@@ -22,6 +22,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from devkb.gitutil import known_commit
 
 class GraphNotBuilt(FileNotFoundError):
     """The project has no graph yet; the message says which command builds it."""
@@ -153,7 +154,7 @@ def _signature(devkb_dir: Path) -> list:
 def _build(code: str, repo_root: Path, devkb_dir: Path) -> CompactIndex:
     manifest = _read_manifest(devkb_dir)
     idx = CompactIndex(code=code, repo_root=str(repo_root), built_at=manifest.get("built_at", ""),
-                       git_head=manifest.get("git_head", ""),
+                       git_head=known_commit(manifest.get("git_head")),
                        github=manifest.get("github") if isinstance(manifest.get("github"), dict) else {})
     uid_to_i: dict[str, int] = {}
     for line in (devkb_dir / "nodes.jsonl").read_text().splitlines():

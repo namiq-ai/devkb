@@ -14,12 +14,12 @@ at HEAD, so a burst of checkouts costs one build, not one per checkout.
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+from devkb.subproc import devkb_argv, devkb_env
 
 try:
     import fcntl
@@ -103,9 +103,7 @@ def logged_build(args: list[str]) -> int:
 
 def _build(args: list[str]) -> tuple[int, str]:
     """Run `devkb build` in a child, so a crash or a kill is a result to log rather than the end of this process."""
-    cmd = [sys.executable, "-P", "-m", "devkb.cli", "build-direct", *args]
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path(__file__).resolve().parent.parent), os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep))
-    p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    p = subprocess.run(devkb_argv("build-direct", *args), env=devkb_env(), capture_output=True, text=True)
     sys.stdout.write(p.stdout)
     sys.stderr.write(p.stderr)
     tail = [ln for ln in p.stderr.strip().splitlines() if ln.strip()]

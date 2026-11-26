@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from devkb import session_context
+from devkb.gitutil import known_commit
 
 BUDGET = 3000          # characters, under 800 tokens (the reference architecture's cap)
 PER_PART = 1500        # characters one pack may take of the bundle
@@ -138,6 +139,8 @@ def branch_files(project: Path) -> list[str]:
 
 def release_bundle(project: Path) -> str:
     tag = _git(project, "describe", "--tags", "--abbrev=0")
+    if tag.startswith("-"):                  # a ref a fetched repository can carry; git would read the range as an option
+        tag = ""
     rng = f"{tag}..HEAD" if tag else "HEAD"
     subjects = _git(project, "log", rng, "--no-merges", "--pretty=%s", "-n", "200").splitlines()
     if not subjects:
@@ -166,7 +169,7 @@ def release_bundle(project: Path) -> str:
 def stale_note(project: Path) -> str:
     """One line when the graph was built at another commit than HEAD: a stale lead is worse than none (spec rule)."""
     try:
-        built = json.loads((project / ".devkb" / "manifest.json").read_text()).get("git_head") or ""
+        built = known_commit(json.loads((project / ".devkb" / "manifest.json").read_text()).get("git_head"))
     except (OSError, ValueError):
         return ""
     head = _git(project, "rev-parse", "HEAD")

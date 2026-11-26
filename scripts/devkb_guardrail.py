@@ -1111,9 +1111,8 @@ LINES_CAP = 60
 def read_tool(repo: Path, *args: str) -> dict | None:
     """One read tool's --json answer (`uses`, `outline`), or None."""
     from devkb import misses
-    root = str(Path(__file__).resolve().parents[1])
-    env = dict(os.environ, PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONWARNINGS="ignore",
-               DEVKB_TELEMETRY="0")
+    from devkb.subproc import devkb_env
+    env = devkb_env(PYTHONWARNINGS="ignore", DEVKB_TELEMETRY="0")
     try:
         p = subprocess.run(misses.devkb_command(repo, *args, "--json"), cwd=repo, env=env, capture_output=True, text=True,
                            timeout=12)
@@ -1695,9 +1694,8 @@ def span_hint(ev: dict, tool: str, inp: dict) -> dict | None:
         return None
     if not path.is_file() or misses.changed_since_build(repo, rel):
         return None
-    root = str(Path(__file__).resolve().parents[1])
-    env = dict(os.environ, PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONWARNINGS="ignore",
-               DEVKB_TELEMETRY="0")
+    from devkb.subproc import devkb_env
+    env = devkb_env(PYTHONWARNINGS="ignore", DEVKB_TELEMETRY="0")
     import subprocess
     try:
         p = subprocess.run(misses.devkb_command(repo, "outline", rel, "--json", "--limit", "5000"), cwd=repo, env=env,

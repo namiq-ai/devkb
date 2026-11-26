@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from devkb.subproc import devkb_argv, devkb_env
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 LIMIT = 6000
@@ -54,7 +55,7 @@ def _pack(project: Path, rel: str, session: str, timeout: float) -> str | None:
     if not path.is_file() or not (project / ".devkb" / "nodes.jsonl").exists() or _seen(project, session, rel, mark=False):
         return None
     proc = subprocess.run(
-        [sys.executable, "-m", "devkb.cli", "pack", "--project", str(project), "file", rel],
+        devkb_argv("pack", "--project", str(project), "file", rel), env=devkb_env(),
         capture_output=True, text=True, timeout=timeout, cwd=str(project), check=False,
     )
     text = proc.stdout.strip()

@@ -32,6 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from devkb.gitutil import resolve_commit  # noqa: E402
 from devkb.project_context import CONFIG_FILES, registry, resolve, run_repo_scripts  # noqa: E402
 from devkb.service import CompactIndex, Staleness, Telemetry, load_index, words  # noqa: E402
 from devkb.test_discovery import _CS_TEST, _JS_TEST, _PY_TEST, pytest_testpaths  # noqa: E402
@@ -848,7 +849,11 @@ class ProcessAPI:
                 if any(h0 <= end and start <= h1 for h0, h1 in hunks)]
 
     def review_pack(self, rev: str, limit: int = 12) -> dict:
-        base, head_rev = rev.split("..", 1) if ".." in rev else (f"{rev}^", rev)
+        ends = rev.split("..", 1) if ".." in rev else (f"{rev}^", rev)
+        # `rev` is the caller's text: only commit ids it resolves to reach the git commands below.
+        base, head_rev = (resolve_commit(self.root, e) for e in ends)
+        if not base or not head_rev:
+            return {"error": f"no diff for {rev}"}
         # Three independent git calls, run together: the diff, the commit subjects, the files moved since the graph.
         with ThreadPoolExecutor(max_workers=3) as pool:
             f_diff = pool.submit(self._git, "diff", "-U0", "--no-color", base, head_rev)
