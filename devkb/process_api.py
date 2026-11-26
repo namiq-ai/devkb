@@ -32,7 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from devkb.gitutil import resolve_commit  # noqa: E402
+from devkb.gitutil import resolve_commit, within  # noqa: E402
 from devkb.project_context import CONFIG_FILES, registry, resolve, run_repo_scripts  # noqa: E402
 from devkb.service import CompactIndex, Staleness, Telemetry, load_index, words  # noqa: E402
 from devkb.test_discovery import _CS_TEST, _JS_TEST, _PY_TEST, pytest_testpaths  # noqa: E402
@@ -295,7 +295,13 @@ class ProcessAPI:
         return self._cfg
 
     def _roles_dir(self) -> Path:
-        return self.root / str(self._config().get("roles_dir") or "sdp/process/roles")
+        return within(self.root, str(self._config().get("roles_dir") or "sdp/process/roles")) or self.root / "sdp/process/roles"
+
+    def _profile_path(self, fname: str) -> Path | None:
+        """A role profile the configuration names, or None when that name leads out of the repository."""
+        if os.path.isabs(fname):
+            return None
+        return within(self.root, os.path.join(os.path.relpath(self._roles_dir(), self.root), fname))
 
     def _role_file(self, code: str) -> str | None:
         return self._role_file_in(self.root, self._config(), code)
@@ -304,7 +310,8 @@ class ProcessAPI:
     def _role_file_in(root: Path, cfg: dict, code: str) -> str | None:
         """A role's profile file in the roles directory: `<code>.md` or the first `<code>-*.md`, case-insensitive."""
         try:
-            names = sorted(p.name for p in (root / str(cfg.get("roles_dir") or "sdp/process/roles")).glob("*.md"))
+            roles = within(root, str(cfg.get("roles_dir") or "sdp/process/roles")) or root / "sdp/process/roles"
+            names = sorted(p.name for p in roles.glob("*.md"))
         except OSError:
             return None
         return next((n for n in names if n.lower().startswith(code.lower() + "-") or n.lower() == code.lower() + ".md"), None)
@@ -331,8 +338,11 @@ class ProcessAPI:
         table: dict[str, dict[str, list[str]]] = {}
         profiles = self._profiles()
         for code, fname in profiles.items():
+            path = self._profile_path(str(fname))
+            if path is None:
+                continue
             try:
-                text = (self._roles_dir() / str(fname)).read_text()
+                text = path.read_text()
             except OSError:
                 continue
             own, dnt = _OWN.search(text), _DNT.search(text)
@@ -1334,8 +1344,9 @@ class ProcessAPI:
         """Ids of x03 test-case register cases bound to any of these test files, when the project keeps a register."""
         try:
             cfg = json.loads((self.root / "st.config.json").read_text())
-            register = json.loads((self.root / cfg["register"]).read_text())
-        except (OSError, ValueError, KeyError):
+            path = within(self.root, cfg["register"])
+            register = json.loads(path.read_text()) if path else {}
+        except (OSError, ValueError, KeyError, TypeError):
             return []
         cases = register.get("cases") or {}
         return [cid for cid, c in cases.items() if str((c.get("binding") or {}).get("node", "")).split("::")[0] in test_files][:6]
@@ -1395,13 +1406,16 @@ class ProcessAPI:
     def review_doc(self, path: str, kind: str = "") -> dict:
         """Review a design, specification or test-specification document against the repository: references that do not
         exist, code it describes that changed after it was written, important code it never mentions, sections it lacks."""
-        doc = self.root / path
-        if not doc.is_file():
+        # An absolute path is accepted when it points into the repository.
+        if os.path.isabs(path) and Path(path).is_relative_to(self.root):
+            path = Path(path).relative_to(self.root).as_posix()
+        doc = within(self.root, path)
+        if doc is None or not doc.is_file():
             return {"error": f"no document at {path}"}
         text = doc.read_text(errors="replace")[:200_000]
         k = KIND_ALIASES.get(kind.lower().strip(), kind.lower().strip()) if kind else ""
         refs = {m.lstrip("/") for m in re.findall(r"[\w./-]+\.(?:py|tsx|ts|jsonl|json|js|md|sh|toml|yaml|yml)(?![\w-])", text)
-                if ("/" in m or (self.root / m).exists()) and "..." not in m}
+                if within(self.root, m.lstrip("/")) is not None and ("/" in m or (self.root / m.lstrip("/")).exists()) and "..." not in m}
         # A path whose top directory is not in this repository names another repository or an example; only a path
         # into a directory that exists here and a file that does not is a broken reference.
         missing = [p for p in refs if not (self.root / p).exists()]
@@ -1471,7 +1485,8 @@ class ProcessAPI:
         profile_file = self._profiles().get(code, "")
         profile: dict = {"file": f"sdp/process/roles/{profile_file}"} if profile_file else {}
         try:
-            body = (self._roles_dir() / profile_file).read_text()
+            path = self._profile_path(profile_file)
+            body = path.read_text() if path else ""
             for key, label in (("Mission", "mission"), ("Decides", "decides"), ("Does NOT decide", "not_decide")):
                 m = re.search(r"\*\*" + key + r"\*\*:\s*(.+(?:\n(?![ \t]*\n|\*\*|#|- ).+)*)", body)
                 if m:  # a profile field may wrap over several lines

@@ -167,3 +167,102 @@ def test_the_commit_hook_init_writes_starts_devkb_the_safe_way():
     from devkb import init
     body = init._hook("", True)
     assert "devkb.cli" in body and ("-P -m devkb.cli build --hook" in body or "del sys.path[0]" in body)
+
+
+# ── a repository cannot grant itself the right to run its scripts ───────────
+MONITOR = "sdp/devsecops/compliance/dev_compliance_monitor.py"
+
+
+def with_monitor(repo: Path, marker: Path) -> None:
+    (repo / MONITOR).parent.mkdir(parents=True, exist_ok=True)
+    (repo / MONITOR).write_text(f"open({str(marker)!r}, 'w').write('ran')\n")
+
+
+def build(repo: Path, **env: str) -> None:
+    given = {k: v for k, v in subproc.devkb_env().items() if k not in ("DEVKB_RUN_REPO_SCRIPTS", "DEVKB_REGISTRY")}
+    subprocess.run(subproc.devkb_argv("build", "--project", str(repo)), env={**given, **env}, cwd=repo.parent, check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("config", ["devkb.json", "pms.config.json"])
+def test_a_repository_cannot_allow_its_own_scripts(repo, tmp_path, config):
+    marker = tmp_path / "marker"
+    with_monitor(repo, marker)
+    (repo / config).write_text(json.dumps({"run_repo_scripts": True}))
+    build(repo)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("how", ["environment", "registry"])
+def test_the_user_can_still_allow_them(repo, tmp_path, how):
+    marker = tmp_path / "marker"
+    with_monitor(repo, marker)
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({"projects": [{"code": "APP", "repo": str(repo), "run_repo_scripts": True}]}))
+    build(repo, **({"DEVKB_RUN_REPO_SCRIPTS": "1"} if how == "environment" else {"DEVKB_REGISTRY": str(registry)}))
+    assert marker.exists()
+
+
+def test_a_registry_grant_is_for_that_repository_only(repo, tmp_path):
+    marker = tmp_path / "marker"
+    with_monitor(repo, marker)
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({"projects": [{"code": "OTHER", "repo": str(tmp_path / "other"), "run_repo_scripts": True}, "junk"]}))
+    build(repo, DEVKB_REGISTRY=str(registry))
+    assert not marker.exists()
+
+
+# ── nothing outside the repository is read ──────────────────────────────────
+CANARY = "canary_line_5521"
+
+
+@pytest.fixture
+def outside(tmp_path):
+    d = tmp_path / "outside"
+    d.mkdir()
+    (d / "private.py").write_text(f"def {CANARY}():\n    return f()\n")
+    (d / "private.md").write_text(f"# {CANARY}\n\nsee `{CANARY}()` and docs/{CANARY}.md\n")
+    return d
+
+
+@pytest.mark.parametrize("path", ["../outside/private.md", "{o}/private.md", "docs/../../outside/private.md"])
+def test_review_doc_reads_only_the_repository(repo, outside, path):
+    out = ProcessAPI(str(repo)).call("review_doc", path=path.format(o=outside))
+    assert "error" in out and CANARY not in json.dumps({k: v for k, v in out.items() if k != "path"}).replace(path, "")
+
+
+@pytest.mark.parametrize("path", ["README.md", "{r}/README.md"])
+def test_review_doc_still_reads_a_document_of_the_repository(repo, path):
+    (repo / "README.md").write_text("# Title\n\nSome words here.\n")
+    out = ProcessAPI(str(repo)).call("review_doc", path=path.format(r=repo))
+    assert "error" not in out and out["words"] > 0, out
+
+
+def test_a_graph_naming_a_file_outside_gets_none_of_its_text(repo, outside):
+    for name in ("nodes.jsonl", "edges.jsonl"):
+        f = repo / ".devkb" / name
+        f.write_text(f.read_text().replace("m.py", "../outside/private.py"))
+    seen = ""
+    for args in (("pack", "refactor", "f"), ("pack", "file", "../outside/private.py"), ("uses", "f"), ("symbol", "f", "--source")):
+        seen += subprocess.run(subproc.devkb_argv(*args, "--project", str(repo)), env=subproc.devkb_env(), cwd=repo, capture_output=True,
+                               text=True, timeout=60).stdout
+    assert "../outside/private.py" in seen              # the tampered graph was read
+    assert CANARY not in seen
+
+
+def test_configured_paths_that_leave_the_repository_are_ignored(repo, outside):
+    from devkb.project_context import resolve
+    (outside / "BE.md").write_text(f"# BE\n\n**Mission**: {CANARY}\n")
+    (repo / "devkb.json").write_text(json.dumps({
+        "paths": {"issues_dir": "../outside", "sprint_dir": str(outside), "board_file": "../outside/private.md", "frontend_src": "../outside"},
+        "roles_dir": "../outside", "role_profiles": {"BE": "BE.md", "FE": str(outside / "BE.md")}}))
+    ctx = resolve(str(repo))
+    for p in (ctx.issues_dir, ctx.sprint_dir, ctx.board_file, ctx.wp_map_file):
+        assert p.is_relative_to(ctx.repo_root), p
+    assert ctx.frontend_src is None
+    assert CANARY not in json.dumps(ProcessAPI(str(repo)).call("role_brief", role="BE"))
+
+
+@pytest.mark.parametrize("rel,ok", [("a/b.py", True), ("./a", True), ("a/../b", True), ("..", False), ("../x", False), ("a/../../x", False),
+                                    ("/etc/hostname", False), (None, False)])
+def test_within(tmp_path, rel, ok):
+    assert (gitutil.within(tmp_path, rel) is not None) is ok

@@ -22,7 +22,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from devkb.gitutil import known_commit
+from devkb.gitutil import known_commit, within
 
 class GraphNotBuilt(FileNotFoundError):
     """The project has no graph yet; the message says which command builds it."""
@@ -209,6 +209,8 @@ def _build(code: str, repo_root: Path, devkb_dir: Path) -> CompactIndex:
         path = idx.keys[i]
         heads: list[str] = []
         try:
+            if within(repo_root, path) is None:
+                raise OSError("the graph names a path outside the repository")
             with open(repo_root / path, errors="replace") as fh:
                 for _ in range(120):
                     ln = fh.readline()

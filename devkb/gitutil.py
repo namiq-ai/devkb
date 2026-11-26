@@ -3,6 +3,7 @@ split out specifically to avoid a circular import between them (build.py
 needs build_symbols.load_cache(), build_symbols.py needs this)."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -28,6 +29,18 @@ def resolve_commit(repo_root: Path, rev: str) -> str:
     except (OSError, ValueError, subprocess.SubprocessError):
         return ""
     return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def within(root: Path, rel: object) -> Path | None:
+    """`rel` under `root`, or None when it is absolute or climbs out with `..`: for a path that comes from a caller, a graph file or the
+    repository's configuration. The check is on the text, so a symlink the repository itself holds is still followed (projects mount
+    directories that way)."""
+    if not isinstance(rel, str) or os.path.isabs(rel):
+        return None
+    flat = os.path.normpath(rel)
+    if flat == os.pardir or flat.startswith(os.pardir + os.sep):
+        return None
+    return root / flat
 
 
 def git_head(repo_root: Path) -> str:

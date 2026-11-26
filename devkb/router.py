@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from devkb import session_context
-from devkb.gitutil import known_commit
+from devkb.gitutil import known_commit, within
 
 BUDGET = 3000          # characters, under 800 tokens (the reference architecture's cap)
 PER_PART = 1500        # characters one pack may take of the bundle
@@ -195,8 +195,9 @@ def proven_raisers(project: Path, message: str, pack_text: str) -> tuple[list[st
     kept = []
     for line in lines:
         m = re.match(r"- `([^`:]+)::", line)
+        path = within(project, m.group(1)) if m else None
         try:
-            body = " ".join(re.findall(r"[a-z0-9']+", (project / m.group(1)).read_text(errors="replace").lower())) if m else ""
+            body = " ".join(re.findall(r"[a-z0-9']+", path.read_text(errors="replace").lower())) if path else ""
         except OSError:
             body = ""
         if any(g in body for g in grams):

@@ -12,11 +12,13 @@ devkb.json (every key optional):
      "paths": {"issues_dir": "issues", "spec_dirs": ["docs", "docs/adr"], "frontend_src": "web/src",
                "frontend_kind": "nextjs", "sprint_dir": "sprints", "board_file": "BOARD.md"},
      "role_profiles": {"BE": "roles/backend.md"}, "roles_dir": "roles", "graph": {"members": []},
-     "run_repo_scripts": false}
+     }
 
-`run_repo_scripts` must be true before devkb imports or runs any script that lives in the analysed
-repository (a readiness gate, a compliance monitor). It is off by default: analysing a repository must
-never execute its code.
+devkb imports or runs a script that lives in the analysed repository (a readiness gate, a compliance monitor) only
+when the person running it allows that: `DEVKB_RUN_REPO_SCRIPTS=1` in the environment, or `"run_repo_scripts": true`
+on the repository's entry in their own registry. It is off by default, and the repository's configuration is never
+asked: analysing a repository must never execute its code, and a repository must not be able to grant itself that.
+A path in the configuration that leaves the repository is ignored.
 """
 from __future__ import annotations
 
@@ -25,6 +27,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from devkb.gitutil import within
 
 CONFIG_FILES = ("devkb.json", "pms.config.json")
 PROJECTS_JSON = Path(os.environ["DEVKB_REGISTRY"]) if os.environ.get("DEVKB_REGISTRY") else None
@@ -40,7 +44,12 @@ def load_config(repo_root: Path) -> dict:
 
 
 def run_repo_scripts(repo_root: Path) -> bool:
-    return bool(load_config(repo_root).get("run_repo_scripts")) or os.environ.get("DEVKB_RUN_REPO_SCRIPTS") == "1"
+    """Whether the user allows devkb to run this repository's own scripts (see the module text). Nothing inside the repository counts."""
+    if os.environ.get("DEVKB_RUN_REPO_SCRIPTS") == "1":
+        return True
+    root = Path(repo_root).resolve()
+    return any(isinstance(p, dict) and p.get("run_repo_scripts") is True and p.get("repo") and Path(p["repo"]).resolve() == root
+               for p in registry())
 
 
 @dataclass(frozen=True)
@@ -154,21 +163,19 @@ def _from_root(code: str | None, repo_root: Path) -> ProjectContext:
     code = code or cfg.get("code") or project.get("code") or repo_root.name.upper()
     ticket_prefix = cfg.get("ticket_prefix") or project.get("code") or code
     paths = cfg.get("paths", {}) if isinstance(cfg.get("paths"), dict) else {}
-    issues_rel = paths.get("issues_dir") or "issues"
-    sprint_rel = paths.get("sprint_dir") or "historical/sprints"
-    board_rel = paths.get("board_file") or "sdp/data/PROJECT_BOARD.md"
-    wp_map_rel = paths.get("orchestrator_wp_map") or "sdp/data/orchestrator/wp-map.json"
+    def inside(key: str, default: str) -> Path:                     # a configured path that leaves the repository falls back to the default
+        return within(repo_root, paths.get(key) or default) or repo_root / default
     return ProjectContext(
         code=code,
         repo_root=repo_root,
         ticket_prefix=ticket_prefix,
-        issues_dir=repo_root / issues_rel,
+        issues_dir=inside("issues_dir", "issues"),
         tests_dir=repo_root / "tests",
-        sprint_dir=repo_root / sprint_rel,
+        sprint_dir=inside("sprint_dir", "historical/sprints"),
         devkb_dir=Path(os.environ["DEVKB_DIR"]) if os.environ.get("DEVKB_DIR") else repo_root / ".devkb",
-        board_file=repo_root / board_rel,
-        wp_map_file=repo_root / wp_map_rel,
-        frontend_src=(repo_root / paths["frontend_src"]) if paths.get("frontend_src") else None,
+        board_file=inside("board_file", "sdp/data/PROJECT_BOARD.md"),
+        wp_map_file=inside("orchestrator_wp_map", "sdp/data/orchestrator/wp-map.json"),
+        frontend_src=within(repo_root, paths["frontend_src"]) if paths.get("frontend_src") else None,
         frontend_kind=paths.get("frontend_kind") or "nextjs",
         spec_dirs=safe_spec_dirs(paths.get("spec_dirs")),
     )
