@@ -166,7 +166,7 @@ def test_every_reply_says_whether_the_graph_is_stale(api):
 
 def test_the_index_is_cached_and_rebuilt_when_the_graph_changes(api, tmp_path):
     store = tmp_path / ".devkb"
-    assert (store / service.CACHE_NAME).exists()
+    assert service.cache_path(store).exists() and not list(store.glob("*.pkl"))
     again = service.load_index("TST", tmp_path, store)
     assert len(again.keys) == len(api.idx.keys)
     (store / "nodes.jsonl").write_text((store / "nodes.jsonl").read_text() + json.dumps(_node("z", "Symbol", "z.py::z")) + "\n")

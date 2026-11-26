@@ -17,9 +17,11 @@ import ast
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
+from devkb.project_context import allows_members
 from devkb.model import DevKBGraph
 from devkb.project_context import load_config
 
@@ -127,7 +129,12 @@ def merge_members(ctx, graph: DevKBGraph, resolve) -> list[dict]:
     """Fold every declared member's graph into `graph`. Returns one summary row per member."""
     summary = []
     routes = _route_matcher(graph)
-    for m in declared_members(ctx.repo_root):
+    declared = declared_members(ctx.repo_root)
+    if declared and not allows_members(ctx.repo_root):
+        print(f"devkb: {len(declared)} declared graph member(s) not merged: set DEVKB_ALLOW_MEMBERS=1, or \"allow_members\": true on this "
+              "repository's registry entry, to let it include other repositories' graphs", file=sys.stderr)
+        return summary
+    for m in declared:
         code, role = str(m["code"]).upper(), str(m.get("role") or "member")
         mctx = resolve(code)
         nodes, edges = _load(mctx.devkb_dir)

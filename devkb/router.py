@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from devkb import session_context
-from devkb.gitutil import known_commit, within
+from devkb.gitutil import known_commit, unsafe_links, within
 
 BUDGET = 3000          # characters, under 800 tokens (the reference architecture's cap)
 PER_PART = 1500        # characters one pack may take of the bundle
@@ -328,7 +328,7 @@ def bundle(route: Route, project: Path, backend: Backend | None = None) -> tuple
 def log_decision(project: Path, event: dict, route: Route, text: str, detail: dict, ms: float) -> None:
     try:
         path = project / ".devkb" / "router.jsonl"
-        if not path.parent.is_dir():                  # a prompt in a project with no graph leaves nothing behind
+        if not path.parent.is_dir() or unsafe_links(project):     # no graph, or a repository that redirects writes: leave nothing
             return
         row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session": event.get("session_id", ""), "route": route.name,
                "why": route.why, "subjects": route.subjects[:4], "chars": len(text), "ms": round(ms, 1), **detail}

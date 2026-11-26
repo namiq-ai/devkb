@@ -31,7 +31,8 @@ def test_a_retry_pushes_over_its_own_earlier_auto_branch(monkeypatch, tmp_path):
     (work / "f").write_text("second attempt\n")
     _git(work, "commit", "-qam", "attempt 2")
     triage.push_auto_branch(work, gd, "auto/5-x")                         # is not a fast-forward; must not be rejected
-    assert "second attempt" in _git(remote, "show", "auto/5-x:f")
+    # `--git-dir`: devkb runs git with `safe.bareRepository=explicit`, which this test process inherits once devkb is imported
+    assert "second attempt" in _git(work, "--git-dir", str(remote), "show", "auto/5-x:f")
 
 
 def test_only_the_daemons_own_branches_are_overwritten(monkeypatch, tmp_path):

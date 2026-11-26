@@ -20,7 +20,8 @@ def _list_tags(repo_root: Path) -> list[str]:
 
 
 def _tag_commit(tag: str, repo_root: Path) -> str | None:
-    out = _run(["git", "rev-list", "-n", "1", tag], repo_root)
+    # the full ref name: a tag fetched from elsewhere may start with `-`, which git would read as an option
+    out = _run(["git", "rev-list", "-n", "1", f"refs/tags/{tag}"], repo_root)
     sha = out.strip()
     return sha or None
 

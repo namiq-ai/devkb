@@ -7,8 +7,62 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from typing import MutableMapping
 
 _COMMIT_ID = re.compile(r"[0-9a-fA-F]{4,64}")
+# Settings git must not take from the repository being read: `core.fsmonitor` is a command git runs on an ordinary query, and a bare repository
+# committed inside a project brings its own configuration with it.
+_GIT_SETTINGS = (("core.fsmonitor", "false"), ("safe.bareRepository", "explicit"))
+# Where devkb (or the agent setup it writes) creates or changes files.
+_WRITTEN = (".devkb", "AGENTS.md", "CLAUDE.md", ".gitignore", ".mcp.json", ".claude")
+
+
+class UnsafeRepository(ValueError):
+    """The repository is laid out so that writing in it would write somewhere else."""
+
+
+def harden_git_env(env: MutableMapping[str, str] = os.environ) -> None:
+    """Add the settings above to every git run from this environment, as command-line configuration (it outranks the repository's), keeping
+    what the caller already set there."""
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        count = 0
+    have = {(env.get(f"GIT_CONFIG_KEY_{i}"), env.get(f"GIT_CONFIG_VALUE_{i}")) for i in range(count)}
+    for key, value in _GIT_SETTINGS:
+        if (key, value) not in have:
+            env[f"GIT_CONFIG_KEY_{count}"], env[f"GIT_CONFIG_VALUE_{count}"] = key, value
+            count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+
+
+def unsafe_links(repo_root: Path) -> list[str]:
+    """Symlinks the repository itself tracks where devkb writes: any under `.devkb/`, and elsewhere one that leaves the repository or leads into
+    `.git`. A link the user made and did not commit is theirs."""
+    try:
+        p = subprocess.run(["git", "ls-files", "-s", "-z", "--", *_WRITTEN], capture_output=True, text=True, cwd=str(repo_root), timeout=20)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    if p.returncode:
+        return []
+    root = Path(repo_root).resolve()
+    bad = []
+    for entry in p.stdout.split("\0"):
+        meta, _, path = entry.partition("\t")
+        if not meta.startswith("120000"):
+            continue
+        target = Path(os.path.realpath(root / path))
+        stays = target.is_relative_to(root) and not target.is_relative_to(root / ".git")
+        if path == ".devkb" or path.startswith(".devkb/") or not stays:
+            bad.append(path)
+    return sorted(bad)
+
+
+def refuse_unsafe_links(repo_root: Path) -> None:
+    bad = unsafe_links(repo_root)
+    if bad:
+        raise UnsafeRepository(f"devkb will not work in {repo_root}: the repository ships a symbolic link where devkb writes "
+                               f"({', '.join(bad[:5])}), so a write would land elsewhere. Remove the link from the repository to use devkb here.")
 
 
 def known_commit(value: object) -> str:

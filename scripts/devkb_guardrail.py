@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import devkb  # noqa: E402,F401  importing it hardens every git this hook runs
 PENDING = Path.home() / ".claude" / "hooks" / ".devkb-guardrail-pending"
 
 REMINDER = ("devkb guardrail: this is a code search in a repository devkb serves ({repo}). For 'where is X defined', "
@@ -978,6 +979,12 @@ def devkb_exe(repo: Path) -> str:
     v = repo / ".venv" / "bin" / "devkb"
     if not v.exists():
         return "devkb"
+    try:                                         # never an executable the repository ships: only the user's own environment
+        shipped = subprocess.run(["git", "-C", str(repo), "ls-files", "--", ".venv"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return "devkb"
+    if shipped.stdout.strip():
+        return "devkb"
     full = str(v.resolve())
     try:                                         # both sides resolved, as project_arg does: a symlinked cwd (#378 review)
         rel = os.path.relpath(v.resolve(), (SEARCH_CWD[0] if SEARCH_CWD else repo).resolve())
@@ -1049,8 +1056,12 @@ def definition_body(repo: Path, m: dict) -> dict:
     ls, le = int(m["ls"]), int(m["le"])
     if le - ls + 1 > READ_CAP:
         return {"lines": None, "more": True}
+    from devkb.gitutil import within
+    path = within(repo, m["k"].split("::", 1)[0])
+    if path is None:
+        return src
     try:
-        lines = (repo / m["k"].split("::", 1)[0]).read_text(errors="replace").splitlines()
+        lines = path.read_text(errors="replace").splitlines()
     except OSError:
         return src
     return {"lines": lines[ls - 1:le]} if le <= len(lines) else src

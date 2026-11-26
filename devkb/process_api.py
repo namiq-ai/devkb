@@ -112,6 +112,9 @@ def is_test_path(path: str, testpaths: tuple[str, ...] = ()) -> bool:
                                 for t in (t[2:] if t.startswith("./") else t for t in testpaths))
 
 
+_ROLE_CODE = re.compile(r"[A-Za-z0-9_-]+")
+
+
 def _lines(block: str) -> list[str]:
     """Paths from a profile's fenced block. An indented line is relative to the directory line above it (OCO writes
     `scripts/` then `  extractors/extract_*.py`); a glob is cut to the prefix before its first `*`; comments after
@@ -321,11 +324,12 @@ class ProcessAPI:
         `team_roles` and the factory's default file names; project_paths is the one place that says so (ODSF-095)."""
         declared = self._config().get("role_profiles")
         if isinstance(declared, dict) and declared:
-            return {str(k): str(v) for k, v in declared.items()}
+            return {str(k): str(v) for k, v in declared.items() if _ROLE_CODE.fullmatch(str(k))}      # a code names an output file
         roster = self._config().get("team_roles")
         if not isinstance(roster, list) or not roster:
             return {}
-        return {str(c).strip().upper(): f for c in roster if (f := self._role_file(str(c).strip().upper()))}
+        codes = (str(c).strip().upper() for c in roster)
+        return {c: f for c in codes if _ROLE_CODE.fullmatch(c) and (f := self._role_file(c))}
 
     def _role_table(self) -> dict[str, dict[str, list[str]]]:
         roles_dir = self._roles_dir()
@@ -866,7 +870,7 @@ class ProcessAPI:
             return {"error": f"no diff for {rev}"}
         # Three independent git calls, run together: the diff, the commit subjects, the files moved since the graph.
         with ThreadPoolExecutor(max_workers=3) as pool:
-            f_diff = pool.submit(self._git, "diff", "-U0", "--no-color", base, head_rev)
+            f_diff = pool.submit(self._git, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", base, head_rev)
             f_msgs = pool.submit(self._git, "log", "--format=%s", f"{base}..{head_rev}")
             f_moved = pool.submit(self._moved_files, head_rev)
             files, msgs, moved = self._parse_diff(f_diff.result()), f_msgs.result(), f_moved.result()
@@ -1407,8 +1411,10 @@ class ProcessAPI:
         """Review a design, specification or test-specification document against the repository: references that do not
         exist, code it describes that changed after it was written, important code it never mentions, sections it lacks."""
         # An absolute path is accepted when it points into the repository.
-        if os.path.isabs(path) and Path(path).is_relative_to(self.root):
-            path = Path(path).relative_to(self.root).as_posix()
+        if os.path.isabs(path):
+            real, root = Path(path).resolve(), self.root.resolve()
+            if real.is_relative_to(root):
+                path = real.relative_to(root).as_posix()
         doc = within(self.root, path)
         if doc is None or not doc.is_file():
             return {"error": f"no document at {path}"}

@@ -62,8 +62,9 @@ Two things, in one repository, because each is only credible with the other:
 - `pip install "devkb[mcp] @ git+https://github.com/namiq-ai/devkb"`, then `devkb build --project .` in any git
   repository. No configuration is required;
   an optional `devkb.json` declares the ticket prefix, issue and specification folders, role profiles and frontend.
-- devkb only reads the repository and runs `git`. It never executes the analysed repository's code unless that
-  repository opts in with `"run_repo_scripts": true`.
+- devkb only reads the repository and runs `git`. It never executes the analysed repository's code unless the person
+  running it allows that (`DEVKB_RUN_REPO_SCRIPTS=1`, or `"run_repo_scripts": true` on their own registry entry for it); nothing in the
+  repository can.
 - The graph lives in the repository's `.devkb/` folder; agents read it through `devkb pack`, `devkb query` or
   `devkb mcp`.
 

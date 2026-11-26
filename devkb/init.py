@@ -29,6 +29,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from devkb.gitutil import refuse_unsafe_links
 from devkb.subproc import devkb_argv
 
 BEGIN, END = "<!-- devkb:begin (managed by `devkb init`; edit outside this block) -->", "<!-- devkb:end -->"
@@ -218,6 +219,7 @@ def _hook(text: str, install: bool) -> str | None:
 
 def run(root: Path, toolset: str | None, hooks: bool, dry_run: bool, claude_hook: bool = False, prompt_hook: str | None = None) -> list[str]:
     """toolset None removes devkb. Returns the changes made (or planned, with dry_run)."""
+    refuse_unsafe_links(root)
     p = Plan(root, dry_run)
     install = toolset is not None
     agents, claude, ignore = _read(root / "AGENTS.md"), _read(root / "CLAUDE.md"), _read(root / ".gitignore")

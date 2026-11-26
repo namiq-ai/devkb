@@ -24,11 +24,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from devkb.gitutil import within
+from devkb.gitutil import refuse_unsafe_links, within
 
 CONFIG_FILES = ("devkb.json", "pms.config.json")
 PROJECTS_JSON = Path(os.environ["DEVKB_REGISTRY"]) if os.environ.get("DEVKB_REGISTRY") else None
@@ -45,10 +46,20 @@ def load_config(repo_root: Path) -> dict:
 
 def run_repo_scripts(repo_root: Path) -> bool:
     """Whether the user allows devkb to run this repository's own scripts (see the module text). Nothing inside the repository counts."""
-    if os.environ.get("DEVKB_RUN_REPO_SCRIPTS") == "1":
+    return _user_allows(repo_root, "run_repo_scripts", "DEVKB_RUN_REPO_SCRIPTS")
+
+
+def allows_members(repo_root: Path) -> bool:
+    """Whether the user allows this repository's `graph.members` to fold other repositories' graphs into its own: the repository names them, and
+    what they hold would then be readable from inside it. `DEVKB_ALLOW_MEMBERS=1`, or `"allow_members": true` on its registry entry."""
+    return _user_allows(repo_root, "allow_members", "DEVKB_ALLOW_MEMBERS")
+
+
+def _user_allows(repo_root: Path, key: str, variable: str) -> bool:
+    if os.environ.get(variable) == "1":
         return True
     root = Path(repo_root).resolve()
-    return any(isinstance(p, dict) and p.get("run_repo_scripts") is True and p.get("repo") and Path(p["repo"]).resolve() == root
+    return any(p.get(key) is True and isinstance(p.get("repo"), str) and os.path.isabs(p["repo"]) and Path(p["repo"]).resolve() == root
                for p in registry())
 
 
@@ -152,16 +163,24 @@ def external_context(code: str, repo_root: Path, devkb_dir: Path) -> ProjectCont
 
 
 def registry() -> list[dict]:
-    if PROJECTS_JSON is None:
+    if PROJECTS_JSON is None or not PROJECTS_JSON.is_absolute():       # a relative one would be read from inside the repository
         return []
-    return (_read_json(PROJECTS_JSON, {}) or {}).get("projects", [])
+    data = _read_json(PROJECTS_JSON, {})
+    projects = data.get("projects") if isinstance(data, dict) else None
+    return [p for p in projects if isinstance(p, dict)] if isinstance(projects, list) else []
+
+
+_PREFIX = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def _from_root(code: str | None, repo_root: Path) -> ProjectContext:
+    refuse_unsafe_links(repo_root)
     cfg = load_config(repo_root)
     project = cfg.get("project") if isinstance(cfg.get("project"), dict) else {}
     code = code or cfg.get("code") or project.get("code") or repo_root.name.upper()
-    ticket_prefix = cfg.get("ticket_prefix") or project.get("code") or code
+    ticket_prefix = str(cfg.get("ticket_prefix") or project.get("code") or code)
+    if not _PREFIX.fullmatch(ticket_prefix):                             # it is part of a file pattern: no separators, no wildcards
+        ticket_prefix = re.sub(r"[^A-Za-z0-9_-]+", "-", repo_root.name.upper()).strip("-") or "TICKET"
     paths = cfg.get("paths", {}) if isinstance(cfg.get("paths"), dict) else {}
     def inside(key: str, default: str) -> Path:                     # a configured path that leaves the repository falls back to the default
         return within(repo_root, paths.get(key) or default) or repo_root / default

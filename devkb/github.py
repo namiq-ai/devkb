@@ -26,6 +26,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Callable
 
 from devkb.project_context import load_config
@@ -123,9 +124,12 @@ def origin_remote(repo_root: Path, extra_host: str | None = None) -> Remote | No
 def resolve_token(host: str) -> str | None:
     """GITHUB_TOKEN (github.com) or the enterprise variables, else the `gh` login for that host. A token is only ever
     sent to the host it was found for."""
-    names: tuple[str, ...] = ("GITHUB_TOKEN", "GH_TOKEN") if host == "github.com" else ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
-    if host != "github.com" and (os.environ.get("GH_HOST") == host or host in (os.environ.get("GITHUB_SERVER_URL") or "")):
-        names += ("GITHUB_TOKEN", "GH_TOKEN")    # CI on that enterprise host (GitHub Actions sets GITHUB_SERVER_URL)
+    names: tuple[str, ...] = ()
+    if host == "github.com":
+        names = ("GITHUB_TOKEN", "GH_TOKEN")
+    elif host in (os.environ.get("GH_HOST"), urlsplit(os.environ.get("GITHUB_SERVER_URL") or "").hostname):
+        # only the host the user (GH_HOST) or the CI runner (GITHUB_SERVER_URL) names: the repository chooses its remote
+        names = ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
     for name in names:
         if os.environ.get(name):
             return os.environ[name].strip()

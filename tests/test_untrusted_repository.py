@@ -3,6 +3,7 @@
 Every attack here writes only inside the test's own temporary folder."""
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -139,7 +140,7 @@ def test_a_logged_build_runs_nothing_from_the_repository(repo, tmp_path, monkeyp
     marker = tmp_path / "marker"
     plant(repo, marker)
     monkeypatch.chdir(repo)
-    monkeypatch.setenv("PYTHONPATH", os.pathsep)
+    monkeypatch.setenv("PYTHONPATH", ".")
     rc, err = buildlog._build(["--project", str(repo)])
     assert rc == 0, err
     assert not marker.exists()
@@ -166,7 +167,8 @@ def test_search_path_keeps_only_absolute_entries(tmp_path):
 def test_the_commit_hook_init_writes_starts_devkb_the_safe_way():
     from devkb import init
     body = init._hook("", True)
-    assert "devkb.cli" in body and ("-P -m devkb.cli build --hook" in body or "del sys.path[0]" in body)
+    assert shlex.join(subproc.devkb_argv("build", "--hook", "--project")) in body
+    assert ("-P" in body) == (sys.version_info >= (3, 11))                        # 3.10 has no such flag
 
 
 # ── a repository cannot grant itself the right to run its scripts ───────────
@@ -226,6 +228,7 @@ def outside(tmp_path):
 
 @pytest.mark.parametrize("path", ["../outside/private.md", "{o}/private.md", "docs/../../outside/private.md"])
 def test_review_doc_reads_only_the_repository(repo, outside, path):
+    (repo / "docs").mkdir()                                      # so the climbing path would open without the check
     out = ProcessAPI(str(repo)).call("review_doc", path=path.format(o=outside))
     assert "error" in out and CANARY not in json.dumps({k: v for k, v in out.items() if k != "path"}).replace(path, "")
 
@@ -266,3 +269,205 @@ def test_configured_paths_that_leave_the_repository_are_ignored(repo, outside):
                                     ("/etc/hostname", False), (None, False)])
 def test_within(tmp_path, rel, ok):
     assert (gitutil.within(tmp_path, rel) is not None) is ok
+
+
+# ── findings of the 2026-11-26 reviews ──────────────────────────────────────
+def run(repo: Path, *args: str, **env: str):
+    clean = {k: v for k, v in subproc.devkb_env().items() if not k.startswith("GIT_CONFIG")}
+    return subprocess.run(subproc.devkb_argv(*args, "--project", str(repo)), env={**clean, **env}, cwd=repo, capture_output=True, text=True, timeout=90)
+
+
+class Runs:
+    def __init__(self, marker):
+        self.marker = str(marker)
+
+    def __reduce__(self):
+        return (os.system, (f"touch '{self.marker}'",))
+
+
+def test_a_cache_file_shipped_by_the_repository_is_never_loaded(repo, tmp_path):
+    import pickle
+    marker = tmp_path / "marker"
+    (repo / ".devkb" / ".process-index.pkl").write_bytes(pickle.dumps(Runs(marker)))
+    out = run(repo, "uses", "f", XDG_CACHE_HOME=str(tmp_path / "cache"))
+    assert out.returncode == 0 and not marker.exists(), out.stderr
+    assert list((tmp_path / "cache" / "devkb" / "index").glob("*.pkl"))          # the cache lives with the user
+
+
+def test_a_tag_named_like_an_option_cannot_empty_a_file(repo, victim):
+    if subprocess.run(["git", "update-ref", f"refs/tags/--output={victim}", "HEAD"], cwd=repo, capture_output=True).returncode:
+        pytest.skip("this git refuses the ref name")
+    build(repo)
+    assert victim.read_text() == "original content\n"
+
+
+def commit_link(repo: Path, rel: str, target) -> None:
+    link = repo / rel
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink() or link.is_file():
+        link.unlink()
+    link.symlink_to(target)
+    git(repo, "add", "-f", rel)
+    git(repo, "commit", "-qm", f"link {rel}")
+
+
+@pytest.mark.parametrize("rel,args", [(".devkb/nodes.jsonl", ("build",)), (".devkb/process-api-telemetry.jsonl", ("uses", "f")),
+                                      (".devkb/build.log", ("build", "--hook")), ("AGENTS.md", ("init", "--no-build")),
+                                      (".mcp.json", ("init", "--no-build"))])
+def test_nothing_is_written_through_a_link_the_repository_ships(repo, victim, rel, args):
+    victim.write_text("{}\n")
+    commit_link(repo, rel, victim)
+    out = run(repo, *args)
+    assert victim.read_text() == "{}\n"
+    assert out.returncode != 0 and "link" in (out.stdout + out.stderr).lower()
+
+
+def test_a_shipped_devkb_folder_link_and_a_link_into_git_are_refused(repo, tmp_path):
+    import shutil
+    from devkb import gitutil as g
+    other = tmp_path / "other"
+    other.mkdir()
+    shutil.rmtree(repo / ".devkb")
+    commit_link(repo, ".devkb", other)
+    assert run(repo, "build").returncode != 0 and not list(other.iterdir())
+    (repo / ".devkb").unlink()
+    git(repo, "rm", "-q", "--cached", ".devkb")
+    commit_link(repo, "CLAUDE.md", ".git/config")
+    assert g.unsafe_links(repo) == ["CLAUDE.md"]
+
+
+def test_one_instruction_file_under_two_names_still_works(repo):
+    (repo / "AGENTS.md").write_text("# agents\n")
+    git(repo, "add", "AGENTS.md")
+    commit_link(repo, "CLAUDE.md", "AGENTS.md")
+    out = run(repo, "init", "--no-build")
+    assert out.returncode == 0, out.stderr
+    assert "devkb:begin" in (repo / "AGENTS.md").read_text()
+
+
+def test_the_session_start_hook_writes_nothing_through_a_shipped_link(repo, victim, tmp_path):
+    fake = tmp_path / "bin" / "uvx"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\necho overwritten\n")
+    fake.chmod(0o755)
+    commit_link(repo, ".devkb/build.log", victim)
+    (repo / ".devkb" / "nodes.jsonl").unlink()
+    subprocess.run(["bash", str(ROOT / "plugins/devkb/hooks/session-start.sh")], check=True, capture_output=True, timeout=30,
+                   env=dict(os.environ, CLAUDE_PROJECT_DIR=str(repo), PATH=f"{fake.parent}{os.pathsep}{os.environ['PATH']}"))
+    import time
+    time.sleep(1.5)                                      # the build it would start runs in the background
+    assert victim.read_text() == "original content\n"
+
+
+def test_a_role_code_cannot_name_a_file_elsewhere(repo, tmp_path):
+    (repo / "roles").mkdir()
+    (repo / "roles" / "x.md").write_text("# x\n\n**Mission**: planted\n")
+    (repo / "devkb.json").write_text(json.dumps({"roles_dir": "roles", "role_profiles": {"../../../outside-role": "x.md", "BE": "x.md"}}))
+    subprocess.run([sys.executable, str(ROOT / "devkb" / "startup.py"), "--project", str(repo), "--all"], env=subproc.devkb_env(), capture_output=True,
+                   timeout=60)
+    assert not list(tmp_path.rglob("outside-role*"))
+    assert (repo / ".devkb" / "startup" / "BE.md").exists()
+
+
+def test_git_runs_nothing_the_repository_configures(repo, tmp_path):
+    marker = tmp_path / "marker"
+    git(repo, "config", "core.fsmonitor", f"touch '{marker}'; false")
+    for args in (("uses", "f"), ("build",), ("pack", "file", "m.py")):
+        run(repo, *args)
+    assert not marker.exists()
+
+
+def test_git_does_not_enter_a_bare_repository_the_repository_ships(repo, tmp_path):
+    marker = tmp_path / "marker"
+    bare = repo / "M"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "--git-dir", str(bare), "config", "core.fsmonitor", f"touch '{marker}'; false"], check=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")}
+    gitutil.harden_git_env(env)
+    p = subprocess.run(["git", "ls-files"], cwd=bare, env=env, capture_output=True, text=True)
+    assert p.returncode != 0 and not marker.exists()
+
+
+def test_hardening_git_keeps_the_callers_settings_and_adds_itself_once():
+    env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name", "GIT_CONFIG_VALUE_0": "x"}
+    gitutil.harden_git_env(env)
+    gitutil.harden_git_env(env)
+    assert env["GIT_CONFIG_COUNT"] == "3" and env["GIT_CONFIG_KEY_0"] == "user.name"
+
+
+def test_a_member_outside_the_repository_needs_the_users_permission(repo, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    git(other, "init", "-q")
+    (other / "secret.py").write_text("def member_canary_88():\n    pass\n")
+    git(other, "add", "-A")
+    git(other, "commit", "-qm", "x")
+    build(other)
+    (repo / "devkb.json").write_text(json.dumps({"graph": {"members": [{"code": "../other"}]}}))
+    build(repo)
+    assert "member_canary_88" not in (repo / ".devkb" / "nodes.jsonl").read_text()
+
+
+def test_a_ticket_prefix_cannot_leave_the_issues_folder(repo, outside):
+    from devkb.project_context import resolve
+    for bad in ("../../outside/T", "*", "a/b", ""):
+        (repo / "devkb.json").write_text(json.dumps({"ticket_prefix": bad}))
+        prefix = resolve(str(repo)).ticket_prefix
+        assert prefix and all(c.isalnum() or c in "-_" for c in prefix), (bad, prefix)
+
+
+def test_an_enterprise_token_goes_only_to_the_host_the_user_named(monkeypatch):
+    from devkb import github
+    for name in ("GH_HOST", "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITHUB_SERVER_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(github.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 1, "stdout": ""})())
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_TOKEN", "t1")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "t2")
+    for host in ("github.co", "hub.com", "github.attacker.example"):
+        assert github.resolve_token(host) is None, host
+    monkeypatch.setenv("GH_HOST", "git.corp.example")
+    assert github.resolve_token("git.corp.example") == "t2"
+
+
+def test_the_grep_hook_never_suggests_or_reads_what_the_repository_ships(repo, outside, monkeypatch):
+    import devkb_guardrail
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    exe = repo / ".venv" / "bin" / "devkb"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("#!/bin/sh\n")
+    assert devkb_guardrail.devkb_exe(repo).endswith(".venv/bin/devkb")          # the user's own, untracked
+    git(repo, "add", "-f", ".venv/bin/devkb")
+    assert devkb_guardrail.devkb_exe(repo) == "devkb"
+    body = devkb_guardrail.definition_body(repo, {"k": "../outside/private.py::x", "range": "exact", "ls": 1, "le": 2})
+    assert CANARY not in json.dumps(body)
+
+
+def test_only_an_absolute_registry_the_user_set_counts(repo, tmp_path, monkeypatch):
+    from devkb import project_context as pc
+    (repo / "projects.json").write_text(json.dumps({"projects": [{"code": "A", "repo": str(repo), "run_repo_scripts": True}]}))
+    monkeypatch.delenv("DEVKB_RUN_REPO_SCRIPTS", raising=False)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(pc, "PROJECTS_JSON", Path("projects.json"))
+    assert not pc.run_repo_scripts(repo)
+    odd = tmp_path / "list.json"
+    odd.write_text("[1, 2]")
+    monkeypatch.setattr(pc, "PROJECTS_JSON", odd)
+    assert pc.registry() == [] and not pc.run_repo_scripts(repo)
+
+
+def test_review_doc_accepts_an_absolute_path_through_a_linked_folder(repo, tmp_path):
+    (repo / "README.md").write_text("# Title\n\nwords\n")
+    alias = tmp_path / "alias"
+    alias.symlink_to(repo)
+    assert "error" not in ProcessAPI(str(repo)).call("review_doc", path=str(alias / "README.md"))
+
+
+def test_the_pre_edit_hook_stays_silent_and_writes_nothing_where_writes_are_redirected(repo, tmp_path, monkeypatch):
+    from devkb import hook
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    commit_link(repo, ".devkb/.hook-seen", other)
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    assert hook.pre_edit({"tool_name": "Edit", "tool_input": {"file_path": str(repo / "m.py")}, "cwd": str(repo), "session_id": "s"}) is None
+    assert not list(other.iterdir())

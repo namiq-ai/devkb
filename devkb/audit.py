@@ -90,8 +90,9 @@ def audit(devkb_dir: Path) -> dict:
     types = collections.Counter(t for t, _ in nodes.values())
     orphans = collections.Counter(nodes[u][0] for u in nodes if not degree[u])
     gen_nodes = collections.Counter(t for u, (t, k) in nodes.items() if GENERATED.search(k.split("::")[0]))
-    size = {name: (devkb_dir / name).stat().st_size for name in ("nodes.jsonl", "edges.jsonl", ".process-index.pkl")
-            if (devkb_dir / name).exists()}
+    from devkb import service  # noqa: PLC0415
+    files = {"nodes.jsonl": devkb_dir / "nodes.jsonl", "edges.jsonl": devkb_dir / "edges.jsonl", ".process-index.pkl": service.cache_path(devkb_dir)}
+    size = {name: path.stat().st_size for name, path in files.items() if path is not None and path.exists()}
     return {"dir": str(devkb_dir), "nodes": len(nodes), "edges": total, "verbs": verbs,
             "types": {t: {"n": n, "orphans": orphans[t], "generated": gen_nodes[t]} for t, n in types.most_common()},
             "unused_verbs": [v for v in VERBS if v not in verb], "bytes": size,
@@ -103,8 +104,8 @@ def audit(devkb_dir: Path) -> dict:
 def timing(code: str, devkb_dir: Path) -> dict:
     from devkb import service  # noqa: PLC0415
     from devkb.process_api import ProcessAPI  # noqa: PLC0415
-    cache = devkb_dir / service.CACHE_NAME
-    if cache.exists():
+    cache = service.cache_path(devkb_dir)
+    if cache is not None and cache.exists():
         cache.unlink()
     t0 = time.perf_counter()
     api = ProcessAPI(code, devkb_dir=devkb_dir, telemetry=False)

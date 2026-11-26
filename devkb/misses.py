@@ -15,7 +15,7 @@ import subprocess
 import time
 from collections import defaultdict
 from pathlib import Path
-from devkb.gitutil import known_commit
+from devkb.gitutil import known_commit, unsafe_links
 from devkb.subproc import devkb_argv, devkb_env
 
 LOG_NAME = "graph-misses.jsonl"
@@ -327,6 +327,8 @@ def record(pending: dict, grep: dict) -> int:
         return 0
     repo = Path(pending["repo"])
     path = repo / ".devkb" / LOG_NAME
+    if unsafe_links(repo):
+        return 0
     n = 0
     for q in pending["queries"]:
         if q["verdict"] in ("complete", "other"):

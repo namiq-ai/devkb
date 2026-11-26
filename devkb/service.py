@@ -12,6 +12,7 @@ whether the repository has moved on, so an agent knows when to trust it.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pickle
@@ -34,8 +35,19 @@ def require_graph(devkb_dir: Path, repo_root: Path | str | None = None) -> None:
         raise GraphNotBuilt(f"no devkb graph at {devkb_dir}: run `devkb build --project {repo_root or Path(devkb_dir).parent}` first")
 
 
-CACHE_VERSION = 15  # module_runs (#389); 14: ref_sites/ref_count/key_reads/key_writes (#143, #148); 13: value_refs/value_ref_count kept (#69); 12: language/linkage/abi_exported/boundary_kind (ADR-DEVKB-009)
-CACHE_NAME = ".process-index.pkl"
+CACHE_VERSION = 16  # 16: kept in the user's cache folder; module_runs (#389); 14: ref_sites/ref_count/key_reads/key_writes (#143, #148); 13: value_refs/value_ref_count kept (#69); 12: language/linkage/abi_exported/boundary_kind (ADR-DEVKB-009)
+def cache_path(devkb_dir: Path, repo_root: Path | None = None) -> Path | None:
+    """Where the parsed graph is cached: the user's cache folder, never the repository, because loading a pickle runs what it says. None (no
+    cache) when that folder cannot be told or lies inside the repository."""
+    base = os.environ.get("XDG_CACHE_HOME", "")
+    try:
+        root = Path(base) if os.path.isabs(base) else Path.home() / ".cache"
+        path = root / "devkb" / "index" / f"{hashlib.sha256(str(Path(devkb_dir).resolve()).encode()).hexdigest()[:32]}.pkl"
+        if repo_root is not None and path.resolve().is_relative_to(Path(repo_root).resolve()):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return path
 BOUNDARY_MECHANISMS = ("extern-c", "ctypes", "cffi", "pyc-api", "pybind11")
 TELEMETRY_NAME = "process-api-telemetry.jsonl"
 
@@ -269,10 +281,12 @@ def _build(code: str, repo_root: Path, devkb_dir: Path) -> CompactIndex:
 
 def load_index(code: str, repo_root: Path, devkb_dir: Path, use_cache: bool = True) -> CompactIndex:
     """Read the cache when it still matches the graph files, else rebuild and save it."""
-    cache = devkb_dir / CACHE_NAME
+    cache = cache_path(devkb_dir, repo_root)
     sig = _signature(devkb_dir)
-    if use_cache and cache.exists():
+    if use_cache and cache is not None and cache.exists():
         try:
+            if hasattr(os, "getuid") and cache.stat().st_uid != os.getuid():
+                raise OSError("the cache file belongs to another user")
             with open(cache, "rb") as fh:
                 saved_sig, idx = pickle.load(fh)
             if saved_sig == sig:
@@ -282,9 +296,14 @@ def load_index(code: str, repo_root: Path, devkb_dir: Path, use_cache: bool = Tr
     if not (Path(devkb_dir) / "nodes.jsonl").exists():
         raise GraphNotBuilt(f"no devkb graph at {devkb_dir}: run `devkb build --project {repo_root}` first")
     idx = _build(code, repo_root, devkb_dir)
+    if cache is None:
+        return idx
     try:
-        with open(cache, "wb") as fh:
+        cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        part = cache.with_name(f"{cache.name}.{os.getpid()}.part")
+        with open(part, "wb") as fh:
             pickle.dump((sig, idx), fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(part, cache)
     except OSError:
         pass
     return idx
