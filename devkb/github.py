@@ -94,15 +94,19 @@ class Remote:
 _REMOTE = re.compile(r"^(?:[A-Za-z][\w+.-]*://)?(?:[^@/]+@)?([^/:@]+)(?::\d+)?[:/](.+?)(?:\.git)?/?$")
 
 
+_HOST = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+
 def parse_remote(url: str) -> Remote | None:
     """host/owner/repo from any of the forms git accepts; a user name or token in the URL is discarded."""
     m = _REMOTE.match((url or "").strip())
     if not m:
         return None
     parts = [p for p in m.group(2).split("/") if p]
-    if len(parts) != 2:
+    host = m.group(1).lower()
+    if len(parts) != 2 or not _HOST.fullmatch(host):          # `?`, `#` and the like would name one host to `gh` and another to HTTP
         return None
-    return Remote(m.group(1).lower(), parts[0], parts[1])
+    return Remote(host, parts[0], parts[1])
 
 
 def is_hosting(host: str, extra: str | None = None) -> bool:
@@ -127,6 +131,8 @@ _TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_E
 def resolve_token(host: str) -> str | None:
     """GITHUB_TOKEN (github.com) or the enterprise variables, else the `gh` login for that host. A token is only ever
     sent to the host it was found for."""
+    if not _HOST.fullmatch(host):
+        return None
     names: tuple[str, ...] = ()
     if host == "github.com":
         names = ("GITHUB_TOKEN", "GH_TOKEN")

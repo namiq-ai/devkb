@@ -981,10 +981,10 @@ def devkb_exe(repo: Path) -> str:
     if not v.exists():
         return "devkb"
     try:                                         # never an executable the repository ships: only the user's own environment
-        shipped = subprocess.run(["git", "-C", str(repo), "ls-files", "--", ".venv"], capture_output=True, text=True, timeout=5)
+        shipped = subprocess.run(["git", "-C", str(repo), "ls-files", "--", ":(icase).venv"], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return "devkb"
-    if shipped.stdout.strip():
+    if shipped.returncode or shipped.stdout.strip():          # git must say it is untracked: its failing says nothing
         return "devkb"
     full = str(v.resolve())
     try:                                         # both sides resolved, as project_arg does: a symlinked cwd (#378 review)

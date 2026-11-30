@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import subprocess
+import unicodedata
 from pathlib import Path
 from typing import MutableMapping
 
@@ -52,6 +53,11 @@ def _index_stamp(root: Path) -> tuple:
     except (OSError, IndexError, ValueError):
         return ()
     return (s.st_ino, s.st_mtime_ns, s.st_size)
+
+
+def _fold(name: str) -> str:
+    """A name as a filesystem that ignores case and Unicode form compares it."""
+    return unicodedata.normalize("NFD", name).casefold()
 
 
 def _lands(root: Path, rel: str, passed: list[str] | None = None) -> Path | None:
@@ -125,39 +131,58 @@ def _own_repository(root: Path) -> bool:
     return r.returncode == 0 and Path(os.fsdecode(r.stdout.rstrip(b"\r\n"))).resolve() == root
 
 
+def _staged(folder: Path) -> bytes | None:
+    """git's staged list of what this folder tracks, or None when git fails there. Bytes: one file name that is not UTF-8 must not make the
+    whole list unreadable."""
+    try:
+        p = subprocess.run(["git", "ls-files", "-s", "-z"], capture_output=True, cwd=str(folder), timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None if p.returncode else p.stdout
+
+
+def _tracked_links(root: Path, listing: bytes, prefix: str = "") -> list[tuple[str, bool]]:
+    """(path, whether to follow it) for the links in `listing` and in the submodules under it. A submodule is listed from inside (git older
+    than 2.36 cannot do that in one call); one that holds files and cannot be listed is returned as not to be followed."""
+    found = []
+    for entry in listing.split(b"\0"):
+        mode = entry[:6]
+        if mode not in (b"120000", b"160000"):
+            continue
+        path = prefix + os.fsdecode(entry.partition(b"\t")[2])
+        at = root / path
+        if mode == b"120000":
+            found.append((path, True))
+            continue
+        try:
+            if os.path.islink(at):
+                found.append((path, False))
+            elif (at / ".git").exists() and _own_repository(at) and (inner := _staged(at)) is not None:
+                found += _tracked_links(root, inner, path + "/")
+            elif any(x.name != ".DS_Store" for x in at.iterdir()):         # macOS leaves that one behind in an empty folder
+                found.append((path, False))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            found.append((path, False))
+    return found
+
+
 def shipped_links(repo_root: Path) -> list[tuple[str, bool]] | None:
     """(path, whether it leads to a place inside the repository and out of `.git`) of every symlink the repository tracks, its submodules'
-    included; a link the user made and did not commit is theirs. A submodule that holds files but that git does not list the contents of
-    counts as leading outside, since what is in it is unknown. In a folder that git does not track, every symlink counts. None when the
-    links cannot all be told: git fails on a repository, or such a folder cannot be looked through."""
+    included; a link the user made and did not commit is theirs. A submodule that holds files but that git cannot list counts as leading
+    outside, since what is in it is unknown. In a folder that git does not track, every symlink counts. None when the links cannot all be
+    told: git fails on a repository, or such a folder cannot be looked through."""
     root = Path(repo_root).resolve()
     stamp = _index_stamp(root)
     if stamp and (seen := _LISTED.get(str(root))) and seen[0] == stamp:
         return seen[1]
     if not root.is_dir():
         return []
-    try:       # bytes: one file name that is not UTF-8 must not make the whole list unreadable
-        p = subprocess.run(["git", "ls-files", "-s", "-z", "--recurse-submodules"], capture_output=True, cwd=str(root), timeout=60)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        p = None
-    if p is not None and not p.returncode and (p.stdout or _own_repository(root)):     # a repository, or a folder of one
-        found = []
-        for entry in p.stdout.split(b"\0"):
-            mode = entry[:6]
-            if mode not in (b"120000", b"160000"):
-                continue
-            path = os.fsdecode(entry.partition(b"\t")[2])
-            if mode == b"120000":
-                found.append((path, True))
-                continue
-            try:                   # a submodule git recursed into is listed by its files, not like this
-                if os.path.islink(root / path) or any((root / path).iterdir()):
-                    found.append((path, False))
-            except FileNotFoundError:
-                pass
-            except OSError:
-                found.append((path, False))
-    elif (root / ".git").exists() or (paths := _folder_links(root)) is None:     # what calls itself a repository is never walked instead
+    listing = _staged(root)
+    if listing is not None and (listing or _own_repository(root)):             # a repository, or a folder of one
+        found = _tracked_links(root, listing)
+    elif (root / ".git").exists() or (paths := _folder_links(root)) is None:   # what calls itself a repository is never walked instead
         return None
     else:
         found = [(path, True) for path in paths]
@@ -176,7 +201,7 @@ def shipped_links(repo_root: Path) -> list[tuple[str, bool]] | None:
 
 
 def _inside(root: Path, target: Path) -> bool:
-    return target.is_relative_to(root) and ".git" not in (x.lower() for x in target.relative_to(root).parts)
+    return target.is_relative_to(root) and ".git" not in (_fold(x) for x in target.relative_to(root).parts)
 
 
 def unsafe_links(repo_root: Path) -> list[str]:
@@ -194,21 +219,21 @@ def write_hazards(repo_root: Path, links: list[tuple[str, bool]] | None) -> list
     ways = list(_WRITTEN)
     for path, _ in links:                          # a tracked link whose name differs from a written one only by case stands for it
         for w in _WRITTEN:
-            if w.lower() == path.lower() or w.lower().startswith(path.lower() + "/"):
+            if _fold(w) == _fold(path) or _fold(w).startswith(_fold(path) + "/"):
                 ways.append(path + w[len(path):])
     escaping: list[str] = []                       # where the links lie on every way that leaves
     for way in ways:
         passed: list[str] = []
         end = _lands(root, way, passed)
         if end is None or not _inside(root, end):
-            escaping += [x.lower() for x in passed]
+            escaping += [_fold(x) for x in passed]
     home = _lands(root, ".devkb")
-    graph = str(home).lower() + os.sep if home is not None and home != root else None
+    graph = _fold(str(home)) + os.sep if home is not None and home != root else None
     bad = []
     for path, stays in links:
         parent = _lands(root, os.path.dirname(path))
-        at = None if parent is None else str(parent / os.path.basename(path)).lower()
-        if path.lower().split("/", 1)[0] == ".devkb":
+        at = None if parent is None else _fold(str(parent / os.path.basename(path)))
+        if _fold(path.split("/", 1)[0]) == ".devkb":
             bad.append(path)
         elif not stays and (at is None or (graph and at.startswith(graph)) or any(x == at or x.startswith(at + os.sep) for x in escaping)):
             bad.append(path)
@@ -249,15 +274,15 @@ def resolve_commit(repo_root: Path, rev: str) -> str:
 
 
 def within(root: Path, rel: object) -> Path | None:
-    """`rel` under `root`, or None when it is absolute or climbs out with `..`: for a path that comes from a caller, a graph file or the
-    repository's configuration. The check is on the text; symlinks the repository ships are judged once, for the whole repository
-    (project_context.link_refusal)."""
+    """`rel` under `root`, or None when it is absolute, holds a `..` or leads into `.git`: for a path that comes from a caller, a graph file
+    or the repository's configuration. `..` is refused outright, since the system follows a link before it applies one. Open what this
+    returns, never `rel` itself. Symlinks the repository ships are judged once, for the whole repository (project_context.link_refusal)."""
     if not isinstance(rel, str) or os.path.isabs(rel):
         return None
-    flat = os.path.normpath(rel)
-    if flat == os.pardir or flat.startswith(os.pardir + os.sep):
+    parts = rel.replace(os.sep, "/").split("/")
+    if ".." in parts or any(_fold(x) == ".git" for x in parts):
         return None
-    return root / flat
+    return root / os.path.normpath(rel)
 
 
 def git_head(repo_root: Path) -> str:

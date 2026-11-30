@@ -306,7 +306,7 @@ class ProcessAPI:
         """A role profile the configuration names, or None when that name leads out of the repository."""
         if os.path.isabs(fname):
             return None
-        return within(self.root, os.path.join(os.path.relpath(self._roles_dir(), self.root), fname))
+        return within(self.root, os.path.normpath(os.path.join(os.path.relpath(self._roles_dir(), self.root), fname)))
 
     def _role_file(self, code: str) -> str | None:
         return self._role_file_in(self.root, self._config(), code)

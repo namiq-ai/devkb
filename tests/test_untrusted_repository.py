@@ -265,8 +265,8 @@ def test_configured_paths_that_leave_the_repository_are_ignored(repo, outside):
     assert CANARY not in json.dumps(ProcessAPI(str(repo)).call("role_brief", role="BE"))
 
 
-@pytest.mark.parametrize("rel,ok", [("a/b.py", True), ("./a", True), ("a/../b", True), ("..", False), ("../x", False), ("a/../../x", False),
-                                    ("/etc/hostname", False), (None, False)])
+@pytest.mark.parametrize("rel,ok", [("a/b.py", True), ("./a", True), (".github/x.yml", True), ("a/../b", False), ("..", False), ("../x", False),
+                                    ("a/../../x", False), ("/etc/hostname", False), (None, False), (".git/config", False), ("a/.GIT/x", False)])
 def test_within(tmp_path, rel, ok):
     assert (gitutil.within(tmp_path, rel) is not None) is ok
 
@@ -820,3 +820,109 @@ def test_the_prompt_hook_says_nothing_about_a_refused_repository_without_a_graph
     assert "canary_subject_3311" in json.dumps(router.on_prompt(asked))
     commit_link(repo, "shared.md", outside)
     assert router.on_prompt(asked) is None
+
+
+# ── findings of the release review ──────────────────────────────────────────
+def shipped_graph(repo: Path, spec_path: str) -> None:
+    """The repository's graph with its one document said to lie at `spec_path`, as a repository can ship it."""
+    nodes = repo / ".devkb" / "nodes.jsonl"
+    text = nodes.read_text()
+    assert "docs/widget.md" in text
+    nodes.write_text(text.replace("docs/widget.md", spec_path))
+
+
+@pytest.mark.parametrize("how", ["through a link inside", "into .git"])
+def test_a_graph_cannot_have_a_document_read_from_outside_or_from_git(repo, tmp_path, how):
+    (repo / "docs").mkdir()
+    (repo / "docs" / "widget.md").write_text("# Widget specification\n\n## widget\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "spec")
+    assert run(repo, "build").returncode == 0
+    secret = "# widget canary_heading_7788\n"
+    if how == "into .git":
+        (repo / ".git" / "note.md").write_text(secret)
+        shipped_graph(repo, ".git/note.md")
+    else:
+        (tmp_path / "private.md").write_text(secret)
+        commit_link(repo, "a/b/d", "../..")                       # leads to the repository itself, so it stays inside
+        shipped_graph(repo, "a/b/d/../private.md")
+        assert (repo / "a/b/d/../private.md").read_text() == secret
+    out = ProcessAPI(str(repo)).call("design_brief", kind="architecture", topic="widget specification")
+    assert "canary_heading_7788" not in json.dumps(out)
+
+
+def test_the_grep_hook_suggests_no_shipped_program_when_git_fails_there(repo, monkeypatch):
+    import devkb_guardrail
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    sub = repo / "src"
+    for rel, text in (("HEAD", "ref: refs/heads/main\n"), ("objects/keep", ""), ("refs/keep", ""), (".venv/bin/devkb", "#!/bin/sh\n")):
+        (sub / rel).parent.mkdir(parents=True, exist_ok=True)
+        (sub / rel).write_text(text)
+    git(repo, "add", "-f", "src")
+    git(repo, "commit", "-qm", "looks bare")
+    assert devkb_guardrail.devkb_exe(sub) == "devkb"
+
+
+@pytest.mark.parametrize("url", ["https://other.example?.github.com/o/r", "https://other.example#.github.com/o/r", "git@other.example%2f.github.com:o/r",
+                                 "https://-h.github.com/o/r"])
+def test_a_remote_whose_host_is_not_a_host_name_gets_no_token(url, monkeypatch):
+    from devkb import github
+    assert github.parse_remote(url) is None
+    asked = []
+    monkeypatch.setattr(github.subprocess, "run", lambda cmd, **k: asked.append(cmd) or type("R", (), {"returncode": 0, "stdout": "stored"})())
+    assert github.resolve_token(url.split("//")[-1].split("@")[-1].split("/o/")[0].split(":")[0]) is None and not asked
+
+
+@pytest.mark.parametrize("url,host", [("git@github.com:o/r.git", "github.com"), ("https://Git.Corp_1.example:8443/o/r", "git.corp_1.example"),
+                                      ("ssh://git@ssh.github.com:443/o/r", "ssh.github.com")])
+def test_an_ordinary_remote_still_parses(url, host):
+    from devkb import github
+    assert github.parse_remote(url).host == host
+
+
+@pytest.mark.parametrize("name", [".devkb", ".devkb/build.log", ".devkb/.building"])
+def test_the_session_start_script_builds_nothing_when_what_it_writes_is_a_link(repo, victim, tmp_path, name):
+    """An untracked link stands for one git's name matching misses and the filesystem resolves."""
+    import shutil
+    import time
+    if name == ".devkb":
+        shutil.rmtree(repo / ".devkb")
+        (tmp_path / "elsewhere").mkdir()
+        (repo / name).symlink_to(tmp_path / "elsewhere")
+    else:
+        (repo / name).unlink(missing_ok=True)
+        # the lock is only touched when nothing is there yet: its link leads to a file that does not exist
+        (repo / name).symlink_to(tmp_path / "created" if name.endswith(".building") else victim)
+    git(repo, "commit", "-q", "--allow-empty", "-m", "newer than the graph")           # so the script wants to build
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "uvx").write_text("#!/bin/sh\necho started\n")
+    (bin_ / "uvx").chmod(0o755)
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=str(repo), PATH=f"{bin_}{os.pathsep}{os.environ['PATH']}")
+    subprocess.run(["bash", str(ROOT / "plugins" / "devkb" / "hooks" / "session-start.sh")], env=env, check=True)
+    time.sleep(1)
+    assert victim.read_text() == "original content\n" and not (tmp_path / "created").exists()
+    assert not (tmp_path / "elsewhere").exists() or not list((tmp_path / "elsewhere").iterdir())
+
+
+@pytest.mark.parametrize("name", [".dev\u212ab/x", ".mcp.j\u017fon"])
+def test_a_name_a_folding_filesystem_would_take_for_a_written_one_counts(repo, victim, name):
+    commit_link(repo, name, victim)
+    assert gitutil.unsafe_links(repo) == [name]
+
+
+def test_submodules_are_listed_without_gits_recursive_staged_listing(repo, outside, tmp_path, monkeypatch):
+    """git before 2.36 refuses `ls-files -s --recurse-submodules`: that form is never asked for."""
+    with_submodule(repo, tmp_path, "lib", "peek.md", outside)
+    asked, real = [], subprocess.run
+    monkeypatch.setattr(gitutil.subprocess, "run", lambda cmd, *a, **k: asked.append(cmd) or real(cmd, *a, **k))
+    gitutil.forget_links()
+    assert ("lib/peek.md", False) in gitutil.shipped_links(repo)
+    assert not [c for c in asked if "--recurse-submodules" in c]
+
+
+def test_a_submodule_never_set_up_may_hold_what_macos_leaves_behind(repo, outside, tmp_path):
+    with_submodule(repo, tmp_path, "lib", "peek.md", outside)
+    git(repo, "submodule", "deinit", "-q", "-f", "lib")
+    (repo / "lib" / ".DS_Store").write_text("")
+    assert gitutil.shipped_links(repo) == []

@@ -221,9 +221,9 @@ def _build(code: str, repo_root: Path, devkb_dir: Path) -> CompactIndex:
         path = idx.keys[i]
         heads: list[str] = []
         try:
-            if within(repo_root, path) is None:
+            if (doc := within(repo_root, path)) is None:
                 raise OSError("the graph names a path outside the repository")
-            with open(repo_root / path, errors="replace") as fh:
+            with open(doc, errors="replace") as fh:
                 for _ in range(120):
                     ln = fh.readline()
                     if not ln:
