@@ -2,7 +2,7 @@
   "mcpServers": {
     "devkb": {
       "command": "uvx",
-      "args": ["--from", "devkb[mcp]>=0.2.1", "devkb", "mcp", "--project", "${CLAUDE_PROJECT_DIR}", "--toolset", "lean-pack"]
+      "args": ["--from", "devkb[mcp]>=0.2.16", "devkb", "mcp", "--project", "${CLAUDE_PROJECT_DIR}", "--toolset", "lean-pack"]
     }
   }
 }
