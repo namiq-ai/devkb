@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from devkb.gitutil import within  # noqa: E402
 from devkb.cpp_symbols import C_LIMITS_TEXT, CXX_LIMITS_TEXT, is_cxx_path  # noqa: E402
 from devkb.process_api import ProcessAPI, asked  # noqa: E402
 from devkb.service import GraphNotBuilt  # noqa: E402
@@ -58,8 +59,9 @@ class Packer:
     # ── evidence ──────────────────────────────────────────────────────────────
     def _file(self, rel: str) -> list[str]:
         if rel not in self._lines:
+            path = within(self.api.root, rel)                 # a graph file can name any path
             try:
-                self._lines[rel] = (self.api.root / rel).read_text(errors="replace").splitlines()
+                self._lines[rel] = path.read_text(errors="replace").splitlines() if path else []
             except OSError:
                 self._lines[rel] = []
         return self._lines[rel]

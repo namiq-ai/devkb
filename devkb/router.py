@@ -33,6 +33,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from devkb import session_context
+from devkb.gitutil import known_commit, within
+from devkb.project_context import link_refusal
 
 BUDGET = 3000          # characters, under 800 tokens (the reference architecture's cap)
 PER_PART = 1500        # characters one pack may take of the bundle
@@ -138,6 +140,8 @@ def branch_files(project: Path) -> list[str]:
 
 def release_bundle(project: Path) -> str:
     tag = _git(project, "describe", "--tags", "--abbrev=0")
+    if tag.startswith("-"):                  # a ref a fetched repository can carry; git would read the range as an option
+        tag = ""
     rng = f"{tag}..HEAD" if tag else "HEAD"
     subjects = _git(project, "log", rng, "--no-merges", "--pretty=%s", "-n", "200").splitlines()
     if not subjects:
@@ -166,7 +170,7 @@ def release_bundle(project: Path) -> str:
 def stale_note(project: Path) -> str:
     """One line when the graph was built at another commit than HEAD: a stale lead is worse than none (spec rule)."""
     try:
-        built = json.loads((project / ".devkb" / "manifest.json").read_text()).get("git_head") or ""
+        built = known_commit(json.loads((project / ".devkb" / "manifest.json").read_text()).get("git_head"))
     except (OSError, ValueError):
         return ""
     head = _git(project, "rev-parse", "HEAD")
@@ -192,8 +196,9 @@ def proven_raisers(project: Path, message: str, pack_text: str) -> tuple[list[st
     kept = []
     for line in lines:
         m = re.match(r"- `([^`:]+)::", line)
+        path = within(project, m.group(1)) if m else None
         try:
-            body = " ".join(re.findall(r"[a-z0-9']+", (project / m.group(1)).read_text(errors="replace").lower())) if m else ""
+            body = " ".join(re.findall(r"[a-z0-9']+", path.read_text(errors="replace").lower())) if path else ""
         except OSError:
             body = ""
         if any(g in body for g in grams):
@@ -324,7 +329,7 @@ def bundle(route: Route, project: Path, backend: Backend | None = None) -> tuple
 def log_decision(project: Path, event: dict, route: Route, text: str, detail: dict, ms: float) -> None:
     try:
         path = project / ".devkb" / "router.jsonl"
-        if not path.parent.is_dir():                  # a prompt in a project with no graph leaves nothing behind
+        if not path.parent.is_dir() or link_refusal(project):     # no graph, or a refused repository: leave nothing
             return
         row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session": event.get("session_id", ""), "route": route.name,
                "why": route.why, "subjects": route.subjects[:4], "chars": len(text), "ms": round(ms, 1), **detail}
@@ -337,6 +342,9 @@ def log_decision(project: Path, event: dict, route: Route, text: str, detail: di
 def on_prompt(event: dict, backend: Backend | None = None) -> dict | None:
     """The UserPromptSubmit hook's JSON answer for one event; None when there is nothing to add."""
     project = Path(os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd") or ".").resolve()
+    if why := link_refusal(project):
+        print(why, file=sys.stderr)
+        return None
     record_task(project, event)
     if os.environ.get("DEVKB_ROUTER") == "0":
         return None

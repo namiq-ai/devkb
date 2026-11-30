@@ -12,10 +12,12 @@ import os
 import re
 import shlex
 import subprocess
-import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+from devkb.gitutil import known_commit
+from devkb.project_context import link_refusal, refuse_unsafe_repository
+from devkb.subproc import devkb_argv, devkb_env
 
 LOG_NAME = "graph-misses.jsonl"
 CODE_LANG = {".py": "python", ".ts": "typescript", ".tsx": "typescript", ".js": "javascript", ".jsx": "javascript",
@@ -74,9 +76,7 @@ def definition_name(pattern: str) -> str | None:
 
 def run_definitions(repo: Path, name: str, timeout: float = 12) -> list[dict] | None:
     """The exact-name definitions of `name` from `devkb symbol NAME --source --json` (the first carries its body), or None."""
-    root = str(Path(__file__).resolve().parents[1])
-    env = dict(os.environ, PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONWARNINGS="ignore",
-               DEVKB_TELEMETRY="0")
+    env = devkb_env(PYTHONWARNINGS="ignore", DEVKB_TELEMETRY="0")
     try:
         p = subprocess.run(devkb_command(repo, "symbol", name, "--source", "--json", "--limit", "50", "--lines", "80"),
                            cwd=repo, env=env, capture_output=True, text=True, timeout=timeout)
@@ -119,15 +119,13 @@ def verdict_of(text: str) -> tuple[str, str]:
 
 
 def devkb_command(repo: Path, *args: str) -> list[str]:
-    return [sys.executable, "-P", "-m", "devkb.cli", *args, "--project", str(repo)]
+    return devkb_argv(*args, "--project", str(repo))
 
 
 def run_query(repo: Path, kind: str, name: str, timeout: float = 12) -> tuple[str, str, str] | None:
     """Run `devkb pack KIND NAME` (refactor: direct callers + definition; change: callers at any depth); (verdict, detail, answer text), or None when devkb has no graph or fails (then
     nothing is substituted and nothing is recorded)."""
-    root = str(Path(__file__).resolve().parents[1])
-    env = dict(os.environ, PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONWARNINGS="ignore",
-               DEVKB_TELEMETRY="0")
+    env = devkb_env(PYTHONWARNINGS="ignore", DEVKB_TELEMETRY="0")
     try:
         p = subprocess.run(devkb_command(repo, "pack", kind, name), cwd=repo, env=env, capture_output=True,
                            text=True, timeout=timeout)
@@ -151,7 +149,7 @@ def graph_state(repo: Path) -> tuple[str, str]:
     heads = []
     for n in ("symbols-manifest.json", "manifest.json"):
         try:
-            h = json.loads((repo / ".devkb" / n).read_text()).get("git_head", "")
+            h = known_commit(json.loads((repo / ".devkb" / n).read_text()).get("git_head"))
         except (OSError, ValueError):
             h = ""
         if h:
@@ -330,6 +328,8 @@ def record(pending: dict, grep: dict) -> int:
         return 0
     repo = Path(pending["repo"])
     path = repo / ".devkb" / LOG_NAME
+    if link_refusal(repo):
+        return 0
     n = 0
     for q in pending["queries"]:
         if q["verdict"] in ("complete", "other"):
@@ -435,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--project", default=".")
     a = ap.parse_args(argv)
     repo = Path(a.project).resolve()
+    refuse_unsafe_repository(repo)
     print(render(repo))
     return 0
 

@@ -27,6 +27,7 @@ import tokenize
 from collections import defaultdict
 from pathlib import Path
 
+from devkb.gitutil import within
 from devkb import session_context
 
 SIMILAR_MIN = 55          # on a 0-60 scale (edit-similarity ratio >= 0.917): below it a fuzzy hit is a suggestion, not a match
@@ -120,8 +121,9 @@ class ReadTools:
     # ── files ─────────────────────────────────────────────────────────────
     def lines(self, rel: str) -> list[str]:
         if rel not in self._lines:
+            path = within(self.root, rel)                     # a graph file can name any path
             try:
-                self._lines[rel] = (self.root / rel).read_text(errors="replace").splitlines()
+                self._lines[rel] = path.read_text(errors="replace").splitlines() if path else []
             except OSError:
                 self._lines[rel] = []
         return self._lines[rel]

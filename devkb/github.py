@@ -26,6 +26,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Callable
 
 from devkb.project_context import load_config
@@ -93,15 +94,19 @@ class Remote:
 _REMOTE = re.compile(r"^(?:[A-Za-z][\w+.-]*://)?(?:[^@/]+@)?([^/:@]+)(?::\d+)?[:/](.+?)(?:\.git)?/?$")
 
 
+_HOST = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+
 def parse_remote(url: str) -> Remote | None:
     """host/owner/repo from any of the forms git accepts; a user name or token in the URL is discarded."""
     m = _REMOTE.match((url or "").strip())
     if not m:
         return None
     parts = [p for p in m.group(2).split("/") if p]
-    if len(parts) != 2:
+    host = m.group(1).lower()
+    if len(parts) != 2 or not _HOST.fullmatch(host):          # `?`, `#` and the like would name one host to `gh` and another to HTTP
         return None
-    return Remote(m.group(1).lower(), parts[0], parts[1])
+    return Remote(host, parts[0], parts[1])
 
 
 def is_hosting(host: str, extra: str | None = None) -> bool:
@@ -120,17 +125,27 @@ def origin_remote(repo_root: Path, extra_host: str | None = None) -> Remote | No
 
 
 # ── authentication and the real transport ─────────────────────────────────────────────────
+_TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
 def resolve_token(host: str) -> str | None:
     """GITHUB_TOKEN (github.com) or the enterprise variables, else the `gh` login for that host. A token is only ever
     sent to the host it was found for."""
-    names: tuple[str, ...] = ("GITHUB_TOKEN", "GH_TOKEN") if host == "github.com" else ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
-    if host != "github.com" and (os.environ.get("GH_HOST") == host or host in (os.environ.get("GITHUB_SERVER_URL") or "")):
-        names += ("GITHUB_TOKEN", "GH_TOKEN")    # CI on that enterprise host (GitHub Actions sets GITHUB_SERVER_URL)
+    if not _HOST.fullmatch(host):
+        return None
+    names: tuple[str, ...] = ()
+    if host == "github.com":
+        names = ("GITHUB_TOKEN", "GH_TOKEN")
+    elif host in (os.environ.get("GH_HOST"), urlsplit(os.environ.get("GITHUB_SERVER_URL") or "").hostname):
+        # only the host the user (GH_HOST) or the CI runner (GITHUB_SERVER_URL) names: the repository chooses its remote
+        names = ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
     for name in names:
         if os.environ.get(name):
             return os.environ[name].strip()
+    # `gh` answers with a token variable for any host it is asked about, so it sees none: only its stored login for this host counts here
+    stored_only = {k: v for k, v in os.environ.items() if k not in _TOKEN_VARIABLES}
     try:
-        r = subprocess.run(["gh", "auth", "token", "--hostname", host], capture_output=True, text=True, timeout=15)
+        r = subprocess.run(["gh", "auth", "token", "--hostname", host], capture_output=True, text=True, timeout=15, env=stored_only)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout.strip() or None if r.returncode == 0 else None

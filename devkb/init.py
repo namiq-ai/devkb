@@ -29,6 +29,9 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from devkb.gitutil import refuse_unsafe_links
+from devkb.project_context import refuse_unsafe_repository
+from devkb.subproc import devkb_argv
 
 BEGIN, END = "<!-- devkb:begin (managed by `devkb init`; edit outside this block) -->", "<!-- devkb:end -->"
 HASH_BEGIN, HASH_END = "# devkb:begin (managed by `devkb init`)", "# devkb:end"
@@ -208,7 +211,7 @@ def _hook(text: str, install: bool) -> str | None:
     code at HEAD. The build runs in the background, serialised and logged by `devkb build --hook` (devkb/buildlog.py)."""
     pkg_parent = Path(__file__).resolve().parent.parent
     body = (f"( R=\"$(git rev-parse --show-toplevel)\" && PYTHONPATH={shlex.quote(str(pkg_parent))} "
-            f"{shlex.quote(sys.executable)} -P -m devkb.cli build --hook --project \"$R\" > /dev/null 2>&1 & )")
+            f"{shlex.join(devkb_argv('build', '--hook', '--project'))} \"$R\" > /dev/null 2>&1 & )")
     if install:
         return _set_block(text or "#!/bin/sh\n", body, HASH_BEGIN, HASH_END)
     out = _drop_block(text, HASH_BEGIN, HASH_END)
@@ -217,6 +220,7 @@ def _hook(text: str, install: bool) -> str | None:
 
 def run(root: Path, toolset: str | None, hooks: bool, dry_run: bool, claude_hook: bool = False, prompt_hook: str | None = None) -> list[str]:
     """toolset None removes devkb. Returns the changes made (or planned, with dry_run)."""
+    (refuse_unsafe_links if toolset is None else refuse_unsafe_repository)(root)      # removing stays possible where devkb will not work
     p = Plan(root, dry_run)
     install = toolset is not None
     agents, claude, ignore = _read(root / "AGENTS.md"), _read(root / "CLAUDE.md"), _read(root / ".gitignore")

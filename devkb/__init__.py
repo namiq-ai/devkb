@@ -9,3 +9,7 @@ domain-coupled and deliberately non-reusable) and not an extension of
 discovery/'s component-architecture graph (discovery/ontology.md scopes
 itself to source structure only, by design).
 """
+
+from devkb.gitutil import harden_git_env as _harden_git_env
+
+_harden_git_env()          # every git this process or a child starts ignores the settings a repository could use to run a command

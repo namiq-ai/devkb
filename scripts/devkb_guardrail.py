@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import devkb  # noqa: E402,F401  importing it hardens every git this hook runs
 PENDING = Path.home() / ".claude" / "hooks" / ".devkb-guardrail-pending"
 
 REMINDER = ("devkb guardrail: this is a code search in a repository devkb serves ({repo}). For 'where is X defined', "
@@ -75,7 +76,8 @@ def served_repo(path: Path) -> Path | None:
         if d == cache:
             return None
         if d.parent == cache / "cpp-corpus" or (d / ".devkb").is_dir() or (d / "devkb" / "cli.py").is_file():
-            return d
+            from devkb.project_context import link_refusal  # noqa: PLC0415
+            return None if link_refusal(d) else d                    # a refused repository is searched as if devkb did not serve it
     return None
 
 
@@ -978,6 +980,12 @@ def devkb_exe(repo: Path) -> str:
     v = repo / ".venv" / "bin" / "devkb"
     if not v.exists():
         return "devkb"
+    try:                                         # never an executable the repository ships: only the user's own environment
+        shipped = subprocess.run(["git", "-C", str(repo), "ls-files", "--", ":(icase).venv"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return "devkb"
+    if shipped.returncode or shipped.stdout.strip():          # git must say it is untracked: its failing says nothing
+        return "devkb"
     full = str(v.resolve())
     try:                                         # both sides resolved, as project_arg does: a symlinked cwd (#378 review)
         rel = os.path.relpath(v.resolve(), (SEARCH_CWD[0] if SEARCH_CWD else repo).resolve())
@@ -1049,8 +1057,12 @@ def definition_body(repo: Path, m: dict) -> dict:
     ls, le = int(m["ls"]), int(m["le"])
     if le - ls + 1 > READ_CAP:
         return {"lines": None, "more": True}
+    from devkb.gitutil import within
+    path = within(repo, m["k"].split("::", 1)[0])
+    if path is None:
+        return src
     try:
-        lines = (repo / m["k"].split("::", 1)[0]).read_text(errors="replace").splitlines()
+        lines = path.read_text(errors="replace").splitlines()
     except OSError:
         return src
     return {"lines": lines[ls - 1:le]} if le <= len(lines) else src
@@ -1111,9 +1123,8 @@ LINES_CAP = 60
 def read_tool(repo: Path, *args: str) -> dict | None:
     """One read tool's --json answer (`uses`, `outline`), or None."""
     from devkb import misses
-    root = str(Path(__file__).resolve().parents[1])
-    env = dict(os.environ, PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONWARNINGS="ignore",
-               DEVKB_TELEMETRY="0")
+    from devkb.subproc import devkb_env
+    env = devkb_env(PYTHONWARNINGS="ignore", DEVKB_TELEMETRY="0")
     try:
         p = subprocess.run(misses.devkb_command(repo, *args, "--json"), cwd=repo, env=env, capture_output=True, text=True,
                            timeout=12)
@@ -1695,9 +1706,8 @@ def span_hint(ev: dict, tool: str, inp: dict) -> dict | None:
         return None
     if not path.is_file() or misses.changed_since_build(repo, rel):
         return None
-    root = str(Path(__file__).resolve().parents[1])
-    env = dict(os.environ, PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONWARNINGS="ignore",
-               DEVKB_TELEMETRY="0")
+    from devkb.subproc import devkb_env
+    env = devkb_env(PYTHONWARNINGS="ignore", DEVKB_TELEMETRY="0")
     import subprocess
     try:
         p = subprocess.run(misses.devkb_command(repo, "outline", rel, "--json", "--limit", "5000"), cwd=repo, env=env,

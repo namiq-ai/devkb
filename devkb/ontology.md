@@ -106,7 +106,7 @@ STORY → EPIC, malformed evidence pack, one evidence id recorded with two confi
   repository whose `origin` is not a GitHub host (`github.com`, a host containing `github`, or `"github": {"host": …}`
   in `devkb.json`) gets no new nodes.
 - **Online is opt-in:** `devkb build --github`, or `{"github": {"enabled": true}}` in `devkb.json` (`--no-github`
-  overrides it). Authentication from `GITHUB_TOKEN` (`GH_ENTERPRISE_TOKEN` for another host) or the `gh` login; host and
+  overrides it). Authentication from `GITHUB_TOKEN` (`GH_ENTERPRISE_TOKEN` for another host, only the one `GH_HOST` names) or the `gh` login; host and
   repository from `origin`. One GraphQL request per 100 pull requests or issues, cached in `.devkb/github/` by each
   item's `updated_at` (a rebuild stops paging at the first item older than the cache). The cache holds only the
   fields above and never leaves the machine.

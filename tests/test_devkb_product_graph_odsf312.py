@@ -31,6 +31,12 @@ def _git_repo(root: Path, files: dict[str, str]) -> None:
         subprocess.run(["git", *cmd], cwd=root, check=True, capture_output=True)
 
 
+@pytest.fixture(autouse=True)
+def _members_allowed(monkeypatch):
+    """Merging another repository's graph is the user's permission (`allows_members`); these tests give it."""
+    monkeypatch.setenv("DEVKB_ALLOW_MEMBERS", "1")
+
+
 def _ctx(code: str, root: Path) -> ProjectContext:
     return ProjectContext(code=code, repo_root=root, ticket_prefix=code, issues_dir=root / "issues", tests_dir=root / "tests",
                           sprint_dir=root / "h", devkb_dir=root / ".devkb", board_file=root / "b.md", wp_map_file=root / "w.json")
