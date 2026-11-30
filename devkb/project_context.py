@@ -19,6 +19,11 @@ when the person running it allows that: `DEVKB_RUN_REPO_SCRIPTS=1` in the enviro
 on the repository's entry in their own registry. It is off by default, and the repository's configuration is never
 asked: analysing a repository must never execute its code, and a repository must not be able to grant itself that.
 A path in the configuration that leaves the repository is ignored.
+
+devkb does not work in a repository that ships (tracks) a symbolic link leading outside it or into `.git`, because
+reading through the link would show files that are not part of the repository. For a repository you trust, such as
+one that mounts shared folders that way, allow it: `"allow_outside_links": true` on its registry entry, or
+`DEVKB_ALLOW_OUTSIDE_LINKS=1`. A link where devkb writes is refused in every case.
 """
 from __future__ import annotations
 
@@ -29,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from devkb.gitutil import refuse_unsafe_links, within
+from devkb.gitutil import UnsafeRepository, refuse_unsafe_links, shipped_links, within
 
 CONFIG_FILES = ("devkb.json", "pms.config.json")
 PROJECTS_JSON = Path(os.environ["DEVKB_REGISTRY"]) if os.environ.get("DEVKB_REGISTRY") else None
@@ -53,6 +58,26 @@ def allows_members(repo_root: Path) -> bool:
     """Whether the user allows this repository's `graph.members` to fold other repositories' graphs into its own: the repository names them, and
     what they hold would then be readable from inside it. `DEVKB_ALLOW_MEMBERS=1`, or `"allow_members": true` on its registry entry."""
     return _user_allows(repo_root, "allow_members", "DEVKB_ALLOW_MEMBERS")
+
+
+def link_refusal(repo_root: Path) -> str:
+    """Why devkb will not work in this repository because of a symlink it ships, or "" when it will."""
+    try:
+        refuse_unsafe_links(repo_root)
+    except UnsafeRepository as e:
+        return str(e)
+    outside = sorted(path for path, stays in shipped_links(repo_root) or [] if not stays)
+    if not outside or _user_allows(repo_root, "allow_outside_links", "DEVKB_ALLOW_OUTSIDE_LINKS"):
+        return ""
+    shown = ", ".join(outside[:5]) + (f" and {len(outside) - 5} more" if len(outside) > 5 else "")
+    return (f"devkb will not work in {repo_root}: the repository ships symbolic links that lead outside it ({shown}), so devkb could read "
+            "files that are not part of it. If you trust this repository, set \"allow_outside_links\": true on its entry in your "
+            "DEVKB_REGISTRY file, or DEVKB_ALLOW_OUTSIDE_LINKS=1.")
+
+
+def refuse_unsafe_repository(repo_root: Path) -> None:
+    if why := link_refusal(repo_root):
+        raise UnsafeRepository(why)
 
 
 def _user_allows(repo_root: Path, key: str, variable: str) -> bool:
@@ -157,6 +182,7 @@ def external_context(code: str, repo_root: Path, devkb_dir: Path) -> ProjectCont
     never a fallback of `resolve()`, which keeps refusing an unregistered code; a caller asks for it explicitly, and
     such a repository has no tickets, board or role profiles, so those paths simply do not exist."""
     root = Path(repo_root).resolve()
+    refuse_unsafe_repository(root)
     return ProjectContext(code=code, repo_root=root, ticket_prefix=f"{code}-EXT", issues_dir=root / "issues",
                           tests_dir=root / "tests", sprint_dir=root / "sprints", devkb_dir=Path(devkb_dir),
                           board_file=root / "PROJECT_BOARD.md", wp_map_file=root / "wp-map.json")
@@ -174,7 +200,7 @@ _PREFIX = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def _from_root(code: str | None, repo_root: Path) -> ProjectContext:
-    refuse_unsafe_links(repo_root)
+    refuse_unsafe_repository(repo_root)
     cfg = load_config(repo_root)
     project = cfg.get("project") if isinstance(cfg.get("project"), dict) else {}
     code = code or cfg.get("code") or project.get("code") or repo_root.name.upper()

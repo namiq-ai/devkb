@@ -24,7 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 
+from devkb.gitutil import UnsafeRepository  # noqa: E402
 from devkb.process_api import ProcessAPI, project_for  # noqa: E402
+from devkb.project_context import refuse_unsafe_repository  # noqa: E402
 from devkb.service import GraphNotBuilt  # noqa: E402
 
 
@@ -38,6 +40,8 @@ class _LazyAPI:
     def get(self) -> ProcessAPI:
         if self._api is None:
             self._api = ProcessAPI(self._args[0], devkb_dir=self._args[1])
+        else:                       # the server outlives a pull or a checkout, which can bring in a link the repository did not ship before
+            refuse_unsafe_repository(self._api.root)
         return self._api
 
     def call(self, name: str, /, **kw) -> dict:
@@ -47,6 +51,8 @@ class _LazyAPI:
             return {"error": "no graph yet", "detail": str(e),
                     "next": "the graph is being built in the background on first use; ask again in a minute, or run "
                             "`devkb build --project .` and wait for it"}
+        except UnsafeRepository as e:
+            return {"error": "devkb refuses this repository", "detail": str(e), "next": "tell the user; only they can allow it"}
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, idempotentHint=True, destructiveHint=False, openWorldHint=False)
 CORE = ["sdlc_context", "trace", "find_docs", "callers", "tests_for", "tests_to_run", "impact", "owner", "review_pack",
@@ -151,6 +157,8 @@ def build(api: ProcessAPI, toolset: str = "all") -> FastMCP:
             p = Packer(api.get() if isinstance(api, _LazyAPI) else api)
         except GraphNotBuilt:
             return "No devkb graph yet: it is being built in the background; ask again in a minute."
+        except UnsafeRepository as e:
+            return str(e)
         from devkb.packs import logged_pack  # noqa: PLC0415
         return logged_pack(p, kind, subject, path, role)
 

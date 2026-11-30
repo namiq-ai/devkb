@@ -9,7 +9,7 @@ import re
 import time
 from pathlib import Path
 
-from devkb.gitutil import unsafe_links
+from devkb.project_context import link_refusal
 
 NAME = "session-context.json"
 MAX_AGE = 12 * 3600
@@ -38,7 +38,7 @@ def record(project: Path | str, prompt: str) -> None:
     """Never raises: a hint that cannot be written is simply absent."""
     try:
         d = Path(project) / ".devkb"
-        if d.is_dir() and not unsafe_links(Path(project)):
+        if d.is_dir() and not link_refusal(Path(project)):
             (d / NAME).write_text(json.dumps({"at": time.time(), "words": words(prompt)}))
     except OSError:
         pass

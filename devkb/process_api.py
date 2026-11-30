@@ -33,7 +33,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from devkb.gitutil import resolve_commit, within  # noqa: E402
-from devkb.project_context import CONFIG_FILES, registry, resolve, run_repo_scripts  # noqa: E402
+from devkb.project_context import CONFIG_FILES, refuse_unsafe_repository, registry, resolve, run_repo_scripts  # noqa: E402
 from devkb.service import CompactIndex, Staleness, Telemetry, load_index, words  # noqa: E402
 from devkb.test_discovery import _CS_TEST, _JS_TEST, _PY_TEST, pytest_testpaths  # noqa: E402
 
@@ -172,6 +172,8 @@ class ProcessAPI:
         else:
             self.ctx = resolve(code)
         self.root: Path = Path(os.environ["DEVKB_REPO"]).resolve() if os.environ.get("DEVKB_REPO") else self.ctx.repo_root
+        if self.root != self.ctx.repo_root:                  # DEVKB_REPO names another checkout than the one resolved
+            refuse_unsafe_repository(self.root)
         store = devkb_dir or (Path(os.environ["DEVKB_DIR"]) if os.environ.get("DEVKB_DIR") else self.ctx.devkb_dir)
         self.store: Path = store
         self.idx: CompactIndex = load_index(self.ctx.code, self.root, store, use_cache)

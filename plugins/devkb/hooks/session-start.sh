@@ -6,7 +6,7 @@ d="${CLAUDE_PROJECT_DIR:-$PWD}"
 g() { git -c core.fsmonitor=false -c safe.bareRepository=explicit -C "$d" "$@"; }
 g rev-parse --git-dir >/dev/null 2>&1 || exit 0                    # not a git repository: nothing to do
 # A repository that ships a symbolic link under .devkb/ would redirect what is written here: write nothing.
-if g ls-files -s -- .devkb | grep -q '^120000'; then exit 0; fi
+if g ls-files -s -- ':(icase).devkb' | grep -q '^120000'; then exit 0; fi
 # Keep .devkb/ out of `git status` without touching any tracked file: git's local exclude list.
 ex="$(g rev-parse --git-path info/exclude)"; case "$ex" in /*) ;; *) ex="$d/$ex" ;; esac
 # A last line without its newline is ended first, so `*.log` does not become `*.log.devkb/` (#74).

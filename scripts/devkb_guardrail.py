@@ -76,7 +76,8 @@ def served_repo(path: Path) -> Path | None:
         if d == cache:
             return None
         if d.parent == cache / "cpp-corpus" or (d / ".devkb").is_dir() or (d / "devkb" / "cli.py").is_file():
-            return d
+            from devkb.project_context import link_refusal  # noqa: PLC0415
+            return None if link_refusal(d) else d                    # a refused repository is searched as if devkb did not serve it
     return None
 
 

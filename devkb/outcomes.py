@@ -164,7 +164,10 @@ def main(argv: list[str] | None = None) -> int:
     if a.guardrail:
         print(render_guardrail(Path(a.log) if a.log else None, str(Path(a.project).resolve()) if a.project else ""))
     else:
-        print(render_stats(Path(a.project or ".").resolve()))
+        repo = Path(a.project or ".").resolve()
+        from devkb.project_context import refuse_unsafe_repository  # noqa: PLC0415
+        refuse_unsafe_repository(repo)
+        print(render_stats(repo))
     return 0
 
 

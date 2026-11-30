@@ -33,7 +33,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from devkb import session_context
-from devkb.gitutil import known_commit, unsafe_links, within
+from devkb.gitutil import known_commit, within
+from devkb.project_context import link_refusal
 
 BUDGET = 3000          # characters, under 800 tokens (the reference architecture's cap)
 PER_PART = 1500        # characters one pack may take of the bundle
@@ -328,7 +329,7 @@ def bundle(route: Route, project: Path, backend: Backend | None = None) -> tuple
 def log_decision(project: Path, event: dict, route: Route, text: str, detail: dict, ms: float) -> None:
     try:
         path = project / ".devkb" / "router.jsonl"
-        if not path.parent.is_dir() or unsafe_links(project):     # no graph, or a repository that redirects writes: leave nothing
+        if not path.parent.is_dir() or link_refusal(project):     # no graph, or a refused repository: leave nothing
             return
         row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session": event.get("session_id", ""), "route": route.name,
                "why": route.why, "subjects": route.subjects[:4], "chars": len(text), "ms": round(ms, 1), **detail}
@@ -341,6 +342,9 @@ def log_decision(project: Path, event: dict, route: Route, text: str, detail: di
 def on_prompt(event: dict, backend: Backend | None = None) -> dict | None:
     """The UserPromptSubmit hook's JSON answer for one event; None when there is nothing to add."""
     project = Path(os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd") or ".").resolve()
+    if why := link_refusal(project):
+        print(why, file=sys.stderr)
+        return None
     record_task(project, event)
     if os.environ.get("DEVKB_ROUTER") == "0":
         return None

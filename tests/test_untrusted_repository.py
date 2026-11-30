@@ -471,3 +471,116 @@ def test_the_pre_edit_hook_stays_silent_and_writes_nothing_where_writes_are_redi
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     assert hook.pre_edit({"tool_name": "Edit", "tool_input": {"file_path": str(repo / "m.py")}, "cwd": str(repo), "session_id": "s"}) is None
     assert not list(other.iterdir())
+
+
+# ── nothing is read through a link the repository ships ─────────────────────
+def refused(repo: Path, *args: str, **env: str) -> str:
+    out = run(repo, *args, **env)
+    assert out.returncode != 0 and "allow_outside_links" in out.stderr and "Traceback" not in out.stderr, (out.returncode, out.stdout, out.stderr)
+    return out.stdout + out.stderr
+
+
+@pytest.mark.parametrize("rel, target", [("docs/secret.md", "file"), ("notes", "folder"), ("config.txt", ".git/config")])
+@pytest.mark.parametrize("args", [["build"], ["pack", "file", "m.py"], ["symbol", "f"], ["init", "--no-build"], ["stats"], ["misses"]])
+def test_a_repository_shipping_a_link_that_leads_outside_is_refused(repo, outside, rel, target, args):
+    commit_link(repo, rel, {"file": outside, "folder": outside.parent, ".git/config": repo / ".git" / "config"}[target])
+    assert "OUTSIDE-ONLY-TEXT" not in refused(repo, *args)
+    assert not (repo / "AGENTS.md").exists()
+
+
+def test_a_link_that_stays_inside_and_a_link_the_user_made_are_fine(repo, outside):
+    commit_link(repo, "alias.py", "m.py")
+    (repo / "mine").symlink_to(outside.parent)                                # untracked: the user's own
+    assert run(repo, "build").returncode == 0
+    assert run(repo, "symbol", "f").returncode == 0
+
+
+@pytest.mark.parametrize("how", ["environment", "registry"])
+def test_the_user_can_allow_a_repositorys_outside_links(repo, outside, tmp_path, how):
+    commit_link(repo, "shared.md", outside)
+    reg = tmp_path / "reg.json"
+    reg.write_text(json.dumps({"projects": [{"code": "X", "repo": str(repo.resolve()), "allow_outside_links": True}]}))
+    env = {"DEVKB_ALLOW_OUTSIDE_LINKS": "1"} if how == "environment" else {"DEVKB_REGISTRY": str(reg)}
+    assert run(repo, "build", **env).returncode == 0
+    assert run(repo, "symbol", "f", **env).returncode == 0
+    refused(repo, "symbol", "f")
+
+
+@pytest.mark.parametrize("entry", [{"repo": "elsewhere", "allow_outside_links": True}, {"repo": "this", "allow_outside_links": "yes"},
+                                   {"repo": "this", "run_repo_scripts": True, "allow_members": True}])
+def test_only_that_grant_for_that_repository_allows_its_links(repo, outside, tmp_path, entry):
+    commit_link(repo, "shared.md", outside)
+    reg = tmp_path / "reg.json"
+    where = repo.resolve() if entry["repo"] == "this" else tmp_path
+    reg.write_text(json.dumps({"projects": [dict(entry, code="X", repo=str(where))]}))
+    refused(repo, "build", DEVKB_REGISTRY=str(reg))
+
+
+def test_the_repository_cannot_allow_its_own_links(repo, outside):
+    (repo / "devkb.json").write_text(json.dumps({"allow_outside_links": True, "projects": [{"repo": str(repo), "allow_outside_links": True}]}))
+    git(repo, "add", "devkb.json")
+    commit_link(repo, "shared.md", outside)
+    refused(repo, "build", DEVKB_REGISTRY="devkb.json")
+
+
+@pytest.mark.parametrize("rel", [".devkb", "AGENTS.md", "agents.MD", ".Claude/settings.json"])
+def test_allowing_outside_links_never_allows_one_where_devkb_writes(repo, victim, rel):
+    import shutil
+    if rel == ".devkb":
+        shutil.rmtree(repo / ".devkb")
+    commit_link(repo, rel, victim.parent if rel == ".devkb" else victim)
+    out = run(repo, "build", DEVKB_ALLOW_OUTSIDE_LINKS="1")
+    assert out.returncode != 0 and "where devkb writes" in out.stderr, out.stderr
+    assert victim.read_text() == "original content\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a file name that is not UTF-8")
+def test_a_file_name_that_is_not_utf8_does_not_switch_the_check_off(repo, victim):
+    (repo / ".claude").mkdir()
+    Path(os.fsdecode(os.fsencode(repo / ".claude") + b"/\xff")).write_text("x")
+    git(repo, "add", "-A")
+    commit_link(repo, "CLAUDE.md", victim)
+    assert gitutil.unsafe_links(repo) == ["CLAUDE.md"]
+    out = run(repo, "init", "--no-build")
+    assert out.returncode != 0
+    assert victim.read_text() == "original content\n"
+
+
+def test_a_link_inside_a_submodule_counts(repo, outside, tmp_path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    git(sub, "init", "-q")
+    commit_link(sub, "shared.md", outside)
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "lib")
+    git(repo, "commit", "-qm", "submodule")
+    assert "lib/shared.md" in refused(repo, "build")
+
+
+def test_a_repository_whose_files_cannot_be_listed_is_refused(repo):
+    (repo / ".git" / "index").write_bytes(b"not an index")
+    out = run(repo, "build")
+    assert out.returncode != 0 and "cannot be listed" in out.stderr, out.stderr
+
+
+def test_a_running_server_refuses_a_link_that_arrives_later(repo, outside):
+    pytest.importorskip("mcp")
+    from devkb.mcp_server import _LazyAPI
+    api = _LazyAPI(str(repo), None)
+    assert "error" not in api.call("symbol", query="f")
+    commit_link(repo, "shared.md", outside)
+    out = api.call("symbol", query="f")
+    assert out["error"] == "devkb refuses this repository" and "shared.md" in out["detail"]
+
+
+def test_the_hooks_leave_a_refused_repository_alone(repo, outside, monkeypatch):
+    import devkb_guardrail as guard
+
+    from devkb import router, session_context
+    assert guard.served_repo(repo) == repo.resolve()
+    commit_link(repo, "shared.md", outside)
+    assert guard.served_repo(repo) is None
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
+    assert router.on_prompt({"prompt": "what changed on this branch and who calls the function f in it", "cwd": str(repo)}) is None
+    session_context.record(repo, "who calls the function f in this repository")
+    assert not (repo / ".devkb" / session_context.NAME).exists()
+    assert not (repo / ".devkb" / "router.jsonl").exists()
