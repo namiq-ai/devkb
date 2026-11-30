@@ -65,11 +65,12 @@ Two things, in one repository, because each is only credible with the other:
 - devkb only reads the repository and runs `git`. It never executes the analysed repository's code unless the person
   running it allows that (`DEVKB_RUN_REPO_SCRIPTS=1`, or `"run_repo_scripts": true` on their own registry entry for it); nothing in the
   repository can.
-- devkb does not work in a repository that ships a symbolic link leading outside it or into `.git`: reading through the link would show files
-  that are not part of the repository. The person running it can allow a repository they trust (`DEVKB_ALLOW_OUTSIDE_LINKS=1`, or
-  `"allow_outside_links": true` on its registry entry); a linked worktree is another folder and needs its own. A link where devkb writes is
-  refused in every case. In a folder that is not a git repository every link counts. Not checked: a link inside a git repository that git does
-  not track; a clone cannot deliver one, but an archive that carries its own `.git` folder can.
+- devkb does not work in a repository that tracks a symbolic link leading outside it or into `.git`, or that holds a submodule with files git
+  does not list: reading there would show files that are not part of the repository. In a folder that is not a git repository every link
+  counts, and one that cannot be looked through completely is refused. The person running devkb can allow one they trust (`DEVKB_ALLOW_OUTSIDE_LINKS=1`, or `"allow_outside_links": true` on its registry entry); a
+  linked worktree is another folder and needs its own. A tracked link through which devkb would write is refused in every case.
+- Not protected: a folder that arrives with its own `.git` (an archive or a copied directory). Settings there can make git run commands, and
+  links git does not track are not checked. A clone carries neither.
 - The graph lives in the repository's `.devkb/` folder; agents read it through `devkb pack`, `devkb query` or
   `devkb mcp`.
 

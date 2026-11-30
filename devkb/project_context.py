@@ -20,10 +20,11 @@ on the repository's entry in their own registry. It is off by default, and the r
 asked: analysing a repository must never execute its code, and a repository must not be able to grant itself that.
 A path in the configuration that leaves the repository is ignored.
 
-devkb does not work in a repository that ships (tracks) a symbolic link leading outside it or into `.git`, because
-reading through the link would show files that are not part of the repository. For a repository you trust, such as
-one that mounts shared folders that way, allow it: `"allow_outside_links": true` on its registry entry, or
-`DEVKB_ALLOW_OUTSIDE_LINKS=1`. A link where devkb writes is refused in every case.
+devkb does not work in a repository that tracks a symbolic link leading outside it or into `.git` (or a submodule
+with files git does not list), because reading there would show files that are not part of the repository. In a folder
+that is not a git repository every link counts, and one that cannot be looked through completely is refused. For one
+you trust, such as a repository that mounts shared folders that way, allow it: `"allow_outside_links": true` on its registry entry, or `DEVKB_ALLOW_OUTSIDE_LINKS=1`. A tracked link
+through which devkb would write is refused in every case.
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from devkb.gitutil import UnsafeRepository, refuse_unsafe_links, shipped_links, within
+from devkb.gitutil import UnsafeRepository, refuse_writes, shipped_links, within, write_hazards
 
 CONFIG_FILES = ("devkb.json", "pms.config.json")
 PROJECTS_JSON = Path(os.environ["DEVKB_REGISTRY"]) if os.environ.get("DEVKB_REGISTRY") else None
@@ -61,18 +62,24 @@ def allows_members(repo_root: Path) -> bool:
 
 
 def link_refusal(repo_root: Path) -> str:
-    """Why devkb will not work in this repository because of a symlink it ships, or "" when it will."""
+    """Why devkb will not work here because of what the folder's links could reach, or "" when it will."""
+    outside_allowed = _user_allows(repo_root, "allow_outside_links", "DEVKB_ALLOW_OUTSIDE_LINKS")
+    grant = ("If you trust it, set \"allow_outside_links\": true on its entry in your DEVKB_REGISTRY file, or "
+             "DEVKB_ALLOW_OUTSIDE_LINKS=1.")
+    links = shipped_links(repo_root)
+    if links is None and not (Path(repo_root) / ".git").exists():
+        return "" if outside_allowed else (f"devkb will not work in {repo_root}: it is not a git repository, and its symbolic links cannot "
+                                           f"all be checked (a part cannot be listed, or there are too many files). {grant}")
     try:
-        refuse_unsafe_links(repo_root)
+        refuse_writes(repo_root, write_hazards(repo_root, links))
     except UnsafeRepository as e:
         return str(e)
-    outside = sorted(path for path, stays in shipped_links(repo_root) or [] if not stays)
-    if not outside or _user_allows(repo_root, "allow_outside_links", "DEVKB_ALLOW_OUTSIDE_LINKS"):
+    outside = sorted(path for path, stays in links or [] if not stays)
+    if not outside or outside_allowed:
         return ""
     shown = ", ".join(outside[:5]) + (f" and {len(outside) - 5} more" if len(outside) > 5 else "")
-    return (f"devkb will not work in {repo_root}: the repository ships symbolic links that lead outside it ({shown}), so devkb could read "
-            "files that are not part of it. If you trust this repository, set \"allow_outside_links\": true on its entry in your "
-            "DEVKB_REGISTRY file, or DEVKB_ALLOW_OUTSIDE_LINKS=1.")
+    return (f"devkb will not work in {repo_root}: the repository ships symbolic links that lead outside it, or a submodule git does not "
+            f"list ({shown}), so devkb could read files that are not part of it. {grant}")
 
 
 def refuse_unsafe_repository(repo_root: Path) -> None:

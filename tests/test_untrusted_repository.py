@@ -684,17 +684,139 @@ def test_a_running_server_sees_the_links_of_a_submodule_set_up_later(repo, outsi
     assert api.call("symbol", query="f").get("error") == "devkb refuses this repository"
 
 
+def plain_folder(top: Path, outside: Path) -> Path:
+    folder = top / "unpacked"
+    (folder / "docs").mkdir(parents=True)
+    (folder / "m.py").write_text(SOURCE)
+    (folder / "docs" / "notes.md").symlink_to(outside)
+    return folder
+
+
 @pytest.mark.parametrize("inside_another", [False, True])
 def test_in_a_folder_git_does_not_track_every_link_counts(tmp_path, outside, inside_another):
     base = tmp_path / "base"
-    folder = base / "unpacked"
-    (folder / "docs").mkdir(parents=True)
+    folder = plain_folder(base, outside)
     if inside_another:
         git(base, "init", "-q")
-    (folder / "m.py").write_text(SOURCE)
-    (folder / "docs" / "notes.md").symlink_to(outside)
     assert "docs/notes.md" in refused(folder, "build")
     assert not (folder / ".devkb" / "nodes.jsonl").exists()
+    assert run(folder, "build", DEVKB_ALLOW_OUTSIDE_LINKS="1").returncode == 0
     (folder / "docs" / "notes.md").unlink()
     (folder / "docs" / "same.py").symlink_to("../m.py")
     assert gitutil.shipped_links(folder) == [("docs/same.py", True)]
+
+
+def test_a_folder_that_calls_itself_a_repository_and_is_none_is_always_refused(tmp_path, outside):
+    base = tmp_path / "base"
+    folder = plain_folder(base, outside)
+    git(base, "init", "-q")
+    (folder / ".git").mkdir()
+    (folder / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    assert gitutil.shipped_links(folder) is None
+    assert run(folder, "build", DEVKB_ALLOW_OUTSIDE_LINKS="1").returncode != 0
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a folder its owner cannot list")
+@pytest.mark.parametrize("hidden", [".devkb", "d"])
+def test_a_folder_that_cannot_be_listed_throughout_is_refused(tmp_path, victim, hidden):
+    folder = tmp_path / "unpacked"
+    (folder / hidden).mkdir(parents=True)
+    (folder / "m.py").write_text(SOURCE)
+    (folder / hidden / "nodes.jsonl").symlink_to(victim)
+    (folder / hidden).chmod(0o311)
+    try:
+        out = run(folder, "build")
+    finally:
+        (folder / hidden).chmod(0o755)
+    assert out.returncode != 0 and "cannot all be checked" in out.stderr, out.stderr
+    assert victim.read_text() == "original content\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="builds a path longer than the limit through directory handles")
+def test_a_link_deeper_than_a_path_may_be_does_not_pass_unseen(tmp_path, outside):
+    folder = tmp_path / "unpacked"
+    folder.mkdir()
+    fd = os.open(folder, os.O_RDONLY)
+    for _ in range(18):
+        os.mkdir("d" * 247, dir_fd=fd)
+        child = os.open("d" * 247, os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    os.symlink(outside, "escape", dir_fd=fd)
+    os.close(fd)
+    assert gitutil.shipped_links(folder) is None
+    assert "cannot all be checked" in run(folder, "build").stderr
+
+
+def test_a_folder_with_too_much_in_it_is_refused(tmp_path, monkeypatch):
+    from devkb import project_context as pc
+    for n in range(5):
+        (tmp_path / f"f{n}").write_text("")
+    assert pc.link_refusal(tmp_path) == ""
+    monkeypatch.setattr(gitutil, "_MOST_ENTRIES", 3)
+    assert "cannot all be checked" in pc.link_refusal(tmp_path)
+
+
+@pytest.mark.parametrize("args", [["init", "--remove"], ["init", "--no-build"]])
+def test_init_writes_nothing_in_a_folder_git_cannot_list(tmp_path, victim, args):
+    folder = tmp_path / "unpacked"
+    folder.mkdir()
+    (folder / "AGENTS.md").symlink_to(victim)
+    assert run(folder, *args).returncode != 0
+    assert victim.read_text() == "original content\n"
+
+
+def test_a_repository_with_no_files_yet_is_a_repository(tmp_path):
+    git(tmp_path, "init", "-q")
+    assert gitutil.shipped_links(tmp_path) == []
+
+
+def test_a_submodule_with_files_git_does_not_list_is_refused(repo, outside, tmp_path):
+    with_submodule(repo, tmp_path, "lib", "peek.md", outside)
+    git(repo, "rm", "-q", "--cached", ".gitmodules")
+    git(repo, "commit", "-qm", "unmap")
+    (repo / ".gitmodules").unlink()
+    git(repo, "config", "--remove-section", "submodule.lib")
+    assert (repo / "lib" / "peek.md").is_symlink()
+    assert "lib" in refused(repo, "build")
+    import shutil
+    shutil.rmtree(repo / "lib")
+    (repo / "lib").mkdir()                                       # a submodule never set up holds nothing
+    assert run(repo, "build").returncode == 0
+
+
+def test_a_server_that_had_no_graph_yet_still_looks_again(repo, outside, tmp_path):
+    pytest.importorskip("mcp")
+    import shutil
+
+    from devkb.mcp_server import _LazyAPI
+    with_submodule(repo, tmp_path, "lib", "peek.md", outside)
+    git(repo, "submodule", "deinit", "-q", "-f", "lib")
+    shutil.rmtree(repo / ".devkb")
+    api = _LazyAPI(str(repo), None)
+    assert api.call("symbol", query="f").get("error") == "no graph yet"
+    assert run(repo, "build").returncode == 0
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", "lib")
+    assert api.call("symbol", query="f").get("error") == "devkb refuses this repository"
+
+
+def test_an_allowed_link_devkb_never_writes_through_stays_usable(repo, outside):
+    (repo / "skills" / "mine").mkdir(parents=True)
+    commit_link(repo, "skills/common", outside)
+    commit_link(repo, ".claude/skills", "../skills")
+    assert gitutil.unsafe_links(repo) == []
+    assert run(repo, "init", "--claude-hook", "--no-build", DEVKB_ALLOW_OUTSIDE_LINKS="1").returncode == 0
+    assert run(repo, "build", DEVKB_ALLOW_OUTSIDE_LINKS="1").returncode == 0
+
+
+def test_the_prompt_hook_says_nothing_about_a_refused_repository_without_a_graph(repo, outside, monkeypatch):
+    import shutil
+
+    from devkb import router
+    shutil.rmtree(repo / ".devkb")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "feat: canary_subject_3311")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
+    asked = {"prompt": "draft the release notes for this repository", "cwd": str(repo)}
+    assert "canary_subject_3311" in json.dumps(router.on_prompt(asked))
+    commit_link(repo, "shared.md", outside)
+    assert router.on_prompt(asked) is None

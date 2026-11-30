@@ -14,8 +14,8 @@ _COMMIT_ID = re.compile(r"[0-9a-fA-F]{4,64}")
 # Settings git must not take from the repository being read: `core.fsmonitor` is a command git runs on an ordinary query, and a bare repository
 # committed inside a project brings its own configuration with it.
 _GIT_SETTINGS = (("core.fsmonitor", "false"), ("safe.bareRepository", "explicit"))
-# Where devkb (or the agent setup it writes) creates or changes files.
-_WRITTEN = (".devkb", "AGENTS.md", "CLAUDE.md", ".gitignore", ".mcp.json", ".claude")
+# The files devkb (and `devkb init`) creates or changes; everything under `.devkb/` besides.
+_WRITTEN = ("AGENTS.md", "CLAUDE.md", ".gitignore", ".mcp.json", ".claude/settings.json")
 
 
 class UnsafeRepository(ValueError):
@@ -39,6 +39,7 @@ def harden_git_env(env: MutableMapping[str, str] = os.environ) -> None:
 
 _LISTED: dict[str, tuple[tuple, list[tuple[str, bool]]]] = {}
 _MOST_ENTRIES = 200_000        # of a folder git does not track
+_UNLISTED = "(its files cannot be listed)"
 
 
 def _index_stamp(root: Path) -> tuple:
@@ -53,10 +54,10 @@ def _index_stamp(root: Path) -> tuple:
     return (s.st_ino, s.st_mtime_ns, s.st_size)
 
 
-def _lands(root: Path, rel: str) -> Path | None:
+def _lands(root: Path, rel: str, passed: list[str] | None = None) -> Path | None:
     """Where `rel` under `root` (itself resolved) leads, every link followed one step at a time as the system does it; None when that cannot be
     told (a loop, a path longer than the system takes, an error). `os.path.realpath` is not used: past the path limit it leaves a link
-    unfollowed, and a long enough chain then looks as if it stayed inside."""
+    unfollowed, and a long enough chain then looks as if it stayed inside. `passed` collects where each link on the way lies."""
     done, todo, hops = str(root), rel.split("/")[::-1], 0
     while todo:
         part = todo.pop()
@@ -76,6 +77,8 @@ def _lands(root: Path, rel: str) -> Path | None:
             continue
         except OSError:
             return None
+        if passed is not None:
+            passed.append(step)
         hops += 1
         if hops > 40:
             return None
@@ -87,13 +90,24 @@ def _lands(root: Path, rel: str) -> Path | None:
 
 
 def _folder_links(root: Path) -> list[str] | None:
-    """Every symlink in a folder git does not track, where all of it is as it was delivered; None when there is too much to look through."""
-    found, seen = [], 0
-    for folder, dirs, files in os.walk(root):
-        seen += len(dirs) + len(files)
+    """Every symlink in a folder git does not track, where all of it is as it was delivered; None unless the whole folder could be looked
+    through (a part that cannot be listed or reached, or too much of it)."""
+    found, todo, seen = [], [""], 0
+    while todo:
+        rel = todo.pop()
+        try:
+            with os.scandir(os.path.join(root, rel)) as entries:
+                for e in entries:
+                    seen += 1
+                    path = f"{rel}/{e.name}" if rel else e.name
+                    if e.is_symlink():
+                        found.append(path)
+                    elif e.is_dir(follow_symlinks=False):
+                        todo.append(path)
+        except OSError:
+            return None
         if seen > _MOST_ENTRIES:
             return None
-        found += [os.path.relpath(p, root) for n in dirs + files if os.path.islink(p := os.path.join(folder, n))]
     return found
 
 
@@ -102,63 +116,113 @@ def forget_links() -> None:
     _LISTED.clear()
 
 
+def _own_repository(root: Path) -> bool:
+    """Whether git takes this very folder for the top of a work tree, not a folder of a repository around it."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, cwd=str(root), timeout=20)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and Path(os.fsdecode(r.stdout.rstrip(b"\r\n"))).resolve() == root
+
+
 def shipped_links(repo_root: Path) -> list[tuple[str, bool]] | None:
     """(path, whether it leads to a place inside the repository and out of `.git`) of every symlink the repository tracks, its submodules'
-    included; a link the user made and did not commit is theirs. In a folder that git does not track, every symlink counts. None when the
-    links cannot be listed."""
+    included; a link the user made and did not commit is theirs. A submodule that holds files but that git does not list the contents of
+    counts as leading outside, since what is in it is unknown. In a folder that git does not track, every symlink counts. None when the
+    links cannot all be told: git fails on a repository, or such a folder cannot be looked through."""
     root = Path(repo_root).resolve()
     stamp = _index_stamp(root)
     if stamp and (seen := _LISTED.get(str(root))) and seen[0] == stamp:
         return seen[1]
-    is_repo = (root / ".git" / "HEAD").is_file() or (root / ".git").is_file()
+    if not root.is_dir():
+        return []
     try:       # bytes: one file name that is not UTF-8 must not make the whole list unreadable
         p = subprocess.run(["git", "ls-files", "-s", "-z", "--recurse-submodules"], capture_output=True, cwd=str(root), timeout=60)
     except (OSError, ValueError, subprocess.SubprocessError):
         p = None
-    listed = p is not None and not p.returncode
-    if listed and (is_repo or p.stdout):                    # a repository, or a folder inside one
-        paths = [os.fsdecode(e.partition(b"\t")[2]) for e in p.stdout.split(b"\0") if e.startswith(b"120000")]
-    elif is_repo:
+    if p is not None and not p.returncode and (p.stdout or _own_repository(root)):     # a repository, or a folder of one
+        found = []
+        for entry in p.stdout.split(b"\0"):
+            mode = entry[:6]
+            if mode not in (b"120000", b"160000"):
+                continue
+            path = os.fsdecode(entry.partition(b"\t")[2])
+            if mode == b"120000":
+                found.append((path, True))
+                continue
+            try:                   # a submodule git recursed into is listed by its files, not like this
+                if os.path.islink(root / path) or any((root / path).iterdir()):
+                    found.append((path, False))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                found.append((path, False))
+    elif (root / ".git").exists() or (paths := _folder_links(root)) is None:     # what calls itself a repository is never walked instead
         return None
-    elif (paths := _folder_links(root)) is None:
-        return None
+    else:
+        found = [(path, True) for path in paths]
     links = []
-    for path in paths:
-        target = _lands(root, path)
-        stays = target is not None and target.is_relative_to(root) and ".git" not in (x.lower() for x in target.relative_to(root).parts)
+    for path, follow in found:
+        stays = False
+        if follow:
+            target = _lands(root, path)
+            stays = target is not None and _inside(root, target)
+            if os.name == "nt":    # Windows applies `..` before it follows a link: both readings must stay inside
+                stays = stays and _inside(root, Path(os.path.realpath(root / path)))
         links.append((path, stays))
     if stamp:
         _LISTED[str(root)] = (stamp, links)
     return links
 
 
+def _inside(root: Path, target: Path) -> bool:
+    return target.is_relative_to(root) and ".git" not in (x.lower() for x in target.relative_to(root).parts)
+
+
 def unsafe_links(repo_root: Path) -> list[str]:
-    """Symlinks the repository itself tracks where devkb writes: any under `.devkb/`, and elsewhere one that leaves the repository or leads into
-    `.git`. "Where devkb writes" is the place a write arrives at, so a link inside a folder that `.claude` leads to counts. Names are compared
-    without case, as some filesystems do."""
-    links = shipped_links(repo_root)
+    """Links the repository itself tracks that devkb would write through: any under `.devkb/`, and any on the way to a file devkb writes
+    that ends outside the repository or in `.git`, however many links the way takes. Names are compared without case, as some filesystems
+    do."""
+    return write_hazards(repo_root, shipped_links(repo_root))
+
+
+def write_hazards(repo_root: Path, links: list[tuple[str, bool]] | None) -> list[str]:
+    """`unsafe_links` for a list the caller already has."""
     if links is None:
-        return ["(its files cannot be listed)"]
+        return [_UNLISTED]
     root = Path(repo_root).resolve()
-    written = tuple(w.lower() for w in _WRITTEN)
-
-    def under(path: str, places) -> bool:
-        return any(path == w or path.startswith(w + os.sep) for w in places)
-
-    named = [path for path, _ in links if under(path.lower(), written)]
-    places = [str(t).lower() for rel in (*_WRITTEN, *named) if (t := _lands(root, rel)) is not None]
+    ways = list(_WRITTEN)
+    for path, _ in links:                          # a tracked link whose name differs from a written one only by case stands for it
+        for w in _WRITTEN:
+            if w.lower() == path.lower() or w.lower().startswith(path.lower() + "/"):
+                ways.append(path + w[len(path):])
+    escaping: list[str] = []                       # where the links lie on every way that leaves
+    for way in ways:
+        passed: list[str] = []
+        end = _lands(root, way, passed)
+        if end is None or not _inside(root, end):
+            escaping += [x.lower() for x in passed]
+    home = _lands(root, ".devkb")
+    graph = str(home).lower() + os.sep if home is not None and home != root else None
     bad = []
     for path, stays in links:
         parent = _lands(root, os.path.dirname(path))
         at = None if parent is None else str(parent / os.path.basename(path)).lower()
-        devkb_folder = path.lower().split("/", 1)[0] == ".devkb"
-        if devkb_folder or (not stays and (path in named or at is None or under(at, places))):
+        if path.lower().split("/", 1)[0] == ".devkb":
+            bad.append(path)
+        elif not stays and (at is None or (graph and at.startswith(graph)) or any(x == at or x.startswith(at + os.sep) for x in escaping)):
             bad.append(path)
     return sorted(bad)
 
 
 def refuse_unsafe_links(repo_root: Path) -> None:
-    bad = unsafe_links(repo_root)
+    refuse_writes(repo_root, unsafe_links(repo_root))
+
+
+def refuse_writes(repo_root: Path, bad: list[str]) -> None:
+    if bad == [_UNLISTED]:
+        raise UnsafeRepository(f"devkb will not work in {repo_root}: its files cannot be listed (a git command fails there, or a part "
+                               "cannot be read), so its symbolic links cannot be checked.")
     if bad:
         raise UnsafeRepository(f"devkb will not work in {repo_root}: the repository ships a symbolic link where devkb writes "
                                f"({', '.join(bad[:5])}), so a write would land elsewhere. Remove the link from the repository to use devkb here.")

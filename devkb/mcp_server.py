@@ -38,10 +38,10 @@ class _LazyAPI:
         self._args, self._api = (project, devkb_dir), None
 
     def get(self) -> ProcessAPI:
+        forget_links()        # the server outlives a pull, a checkout or a submodule set up, also between its first tries
         if self._api is None:
             self._api = ProcessAPI(self._args[0], devkb_dir=self._args[1])
-        else:                       # the server outlives a pull or a checkout, which can bring in a link the repository did not ship before
-            forget_links()
+        else:
             refuse_unsafe_repository(self._api.root)
         return self._api
 
