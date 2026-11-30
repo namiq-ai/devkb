@@ -121,6 +121,9 @@ def origin_remote(repo_root: Path, extra_host: str | None = None) -> Remote | No
 
 
 # ── authentication and the real transport ─────────────────────────────────────────────────
+_TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
 def resolve_token(host: str) -> str | None:
     """GITHUB_TOKEN (github.com) or the enterprise variables, else the `gh` login for that host. A token is only ever
     sent to the host it was found for."""
@@ -133,8 +136,10 @@ def resolve_token(host: str) -> str | None:
     for name in names:
         if os.environ.get(name):
             return os.environ[name].strip()
+    # `gh` answers with a token variable for any host it is asked about, so it sees none: only its stored login for this host counts here
+    stored_only = {k: v for k, v in os.environ.items() if k not in _TOKEN_VARIABLES}
     try:
-        r = subprocess.run(["gh", "auth", "token", "--hostname", host], capture_output=True, text=True, timeout=15)
+        r = subprocess.run(["gh", "auth", "token", "--hostname", host], capture_output=True, text=True, timeout=15, env=stored_only)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout.strip() or None if r.returncode == 0 else None

@@ -430,6 +430,25 @@ def test_an_enterprise_token_goes_only_to_the_host_the_user_named(monkeypatch):
     assert github.resolve_token("git.corp.example") == "t2"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in gh is a shell script")
+def test_gh_cannot_hand_a_token_variable_to_a_host_the_user_did_not_name(tmp_path, monkeypatch):
+    from devkb import github
+    gh = tmp_path / "gh"
+    # as gh 2.46 does: a token variable is the answer whatever the host; else the stored login, here for one host only
+    gh.write_text('#!/bin/sh\nt="${GH_ENTERPRISE_TOKEN:-${GITHUB_ENTERPRISE_TOKEN:-${GH_TOKEN:-$GITHUB_TOKEN}}}"\n'
+                  '[ -n "$t" ] && { echo "$t"; exit 0; }\n[ "$4" = stored.example ] && { echo stored-login; exit 0; }\nexit 1\n')
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    for name in ("GH_HOST", "GITHUB_SERVER_URL"):
+        monkeypatch.delenv(name, raising=False)
+    for name in github._TOKEN_VARIABLES:
+        monkeypatch.setenv(name, "from-" + name)
+    assert github.resolve_token("github.attacker.example") is None
+    assert github.resolve_token("stored.example") == "stored-login"
+    monkeypatch.setenv("GH_HOST", "github.attacker.example")
+    assert github.resolve_token("github.attacker.example") == "from-GH_ENTERPRISE_TOKEN"
+
+
 def test_the_grep_hook_never_suggests_or_reads_what_the_repository_ships(repo, outside, monkeypatch):
     import devkb_guardrail
     monkeypatch.setattr("shutil.which", lambda name: None)
