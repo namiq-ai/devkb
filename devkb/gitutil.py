@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 from typing import MutableMapping
@@ -37,6 +38,7 @@ def harden_git_env(env: MutableMapping[str, str] = os.environ) -> None:
 
 
 _LISTED: dict[str, tuple[tuple, list[tuple[str, bool]]]] = {}
+_MOST_ENTRIES = 200_000        # of a folder git does not track
 
 
 def _index_stamp(root: Path) -> tuple:
@@ -51,26 +53,79 @@ def _index_stamp(root: Path) -> tuple:
     return (s.st_ino, s.st_mtime_ns, s.st_size)
 
 
+def _lands(root: Path, rel: str) -> Path | None:
+    """Where `rel` under `root` (itself resolved) leads, every link followed one step at a time as the system does it; None when that cannot be
+    told (a loop, a path longer than the system takes, an error). `os.path.realpath` is not used: past the path limit it leaves a link
+    unfollowed, and a long enough chain then looks as if it stayed inside."""
+    done, todo, hops = str(root), rel.split("/")[::-1], 0
+    while todo:
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            done = os.path.dirname(done)
+            continue
+        step = os.path.join(done, part)
+        try:
+            if not stat.S_ISLNK(os.lstat(step).st_mode):
+                done = step
+                continue
+            to = os.readlink(step)
+        except (FileNotFoundError, NotADirectoryError):
+            done = step                 # nothing there yet: the rest is taken as written
+            continue
+        except OSError:
+            return None
+        hops += 1
+        if hops > 40:
+            return None
+        if os.path.isabs(to):
+            done = Path(to).anchor
+            to = to[len(done):]
+        todo.extend(to.replace(os.sep, "/").split("/")[::-1])
+    return Path(done)
+
+
+def _folder_links(root: Path) -> list[str] | None:
+    """Every symlink in a folder git does not track, where all of it is as it was delivered; None when there is too much to look through."""
+    found, seen = [], 0
+    for folder, dirs, files in os.walk(root):
+        seen += len(dirs) + len(files)
+        if seen > _MOST_ENTRIES:
+            return None
+        found += [os.path.relpath(p, root) for n in dirs + files if os.path.islink(p := os.path.join(folder, n))]
+    return found
+
+
+def forget_links() -> None:
+    """For a process that outlives one question: look again, since a submodule set up meanwhile leaves the index as it was."""
+    _LISTED.clear()
+
+
 def shipped_links(repo_root: Path) -> list[tuple[str, bool]] | None:
     """(path, whether it leads to a place inside the repository and out of `.git`) of every symlink the repository tracks, its submodules'
-    included. A link the user made and did not commit is theirs. None when this is a git repository whose files cannot be listed."""
+    included; a link the user made and did not commit is theirs. In a folder that git does not track, every symlink counts. None when the
+    links cannot be listed."""
     root = Path(repo_root).resolve()
     stamp = _index_stamp(root)
     if stamp and (seen := _LISTED.get(str(root))) and seen[0] == stamp:
         return seen[1]
+    is_repo = (root / ".git" / "HEAD").is_file() or (root / ".git").is_file()
     try:       # bytes: one file name that is not UTF-8 must not make the whole list unreadable
         p = subprocess.run(["git", "ls-files", "-s", "-z", "--recurse-submodules"], capture_output=True, cwd=str(root), timeout=60)
     except (OSError, ValueError, subprocess.SubprocessError):
         p = None
-    if p is None or p.returncode:
-        return None if (root / ".git" / "HEAD").is_file() or (root / ".git").is_file() else []
+    listed = p is not None and not p.returncode
+    if listed and (is_repo or p.stdout):                    # a repository, or a folder inside one
+        paths = [os.fsdecode(e.partition(b"\t")[2]) for e in p.stdout.split(b"\0") if e.startswith(b"120000")]
+    elif is_repo:
+        return None
+    elif (paths := _folder_links(root)) is None:
+        return None
     links = []
-    for entry in p.stdout.split(b"\0"):
-        if not entry.startswith(b"120000"):
-            continue
-        path = os.fsdecode(entry.partition(b"\t")[2])
-        target = Path(os.path.realpath(root / path))
-        stays = target.is_relative_to(root) and ".git" not in (x.lower() for x in target.relative_to(root).parts)
+    for path in paths:
+        target = _lands(root, path)
+        stays = target is not None and target.is_relative_to(root) and ".git" not in (x.lower() for x in target.relative_to(root).parts)
         links.append((path, stays))
     if stamp:
         _LISTED[str(root)] = (stamp, links)
@@ -79,15 +134,25 @@ def shipped_links(repo_root: Path) -> list[tuple[str, bool]] | None:
 
 def unsafe_links(repo_root: Path) -> list[str]:
     """Symlinks the repository itself tracks where devkb writes: any under `.devkb/`, and elsewhere one that leaves the repository or leads into
-    `.git`. Names are compared without case, as some filesystems do."""
+    `.git`. "Where devkb writes" is the place a write arrives at, so a link inside a folder that `.claude` leads to counts. Names are compared
+    without case, as some filesystems do."""
     links = shipped_links(repo_root)
     if links is None:
         return ["(its files cannot be listed)"]
+    root = Path(repo_root).resolve()
     written = tuple(w.lower() for w in _WRITTEN)
+
+    def under(path: str, places) -> bool:
+        return any(path == w or path.startswith(w + os.sep) for w in places)
+
+    named = [path for path, _ in links if under(path.lower(), written)]
+    places = [str(t).lower() for rel in (*_WRITTEN, *named) if (t := _lands(root, rel)) is not None]
     bad = []
     for path, stays in links:
-        low = path.lower()
-        if any(low == w or low.startswith(w + "/") for w in written) and (low.split("/", 1)[0] == ".devkb" or not stays):
+        parent = _lands(root, os.path.dirname(path))
+        at = None if parent is None else str(parent / os.path.basename(path)).lower()
+        devkb_folder = path.lower().split("/", 1)[0] == ".devkb"
+        if devkb_folder or (not stays and (path in named or at is None or under(at, places))):
             bad.append(path)
     return sorted(bad)
 

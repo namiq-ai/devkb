@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 
-from devkb.gitutil import UnsafeRepository  # noqa: E402
+from devkb.gitutil import UnsafeRepository, forget_links  # noqa: E402
 from devkb.process_api import ProcessAPI, project_for  # noqa: E402
 from devkb.project_context import refuse_unsafe_repository  # noqa: E402
 from devkb.service import GraphNotBuilt  # noqa: E402
@@ -41,6 +41,7 @@ class _LazyAPI:
         if self._api is None:
             self._api = ProcessAPI(self._args[0], devkb_dir=self._args[1])
         else:                       # the server outlives a pull or a checkout, which can bring in a link the repository did not ship before
+            forget_links()
             refuse_unsafe_repository(self._api.root)
         return self._api
 

@@ -484,7 +484,7 @@ def refused(repo: Path, *args: str, **env: str) -> str:
 @pytest.mark.parametrize("args", [["build"], ["pack", "file", "m.py"], ["symbol", "f"], ["init", "--no-build"], ["stats"], ["misses"]])
 def test_a_repository_shipping_a_link_that_leads_outside_is_refused(repo, outside, rel, target, args):
     commit_link(repo, rel, {"file": outside, "folder": outside.parent, ".git/config": repo / ".git" / "config"}[target])
-    assert "OUTSIDE-ONLY-TEXT" not in refused(repo, *args)
+    assert CANARY not in refused(repo, *args)
     assert not (repo / "AGENTS.md").exists()
 
 
@@ -584,3 +584,98 @@ def test_the_hooks_leave_a_refused_repository_alone(repo, outside, monkeypatch):
     session_context.record(repo, "who calls the function f in this repository")
     assert not (repo / ".devkb" / session_context.NAME).exists()
     assert not (repo / ".devkb" / "router.jsonl").exists()
+
+
+def deep_chain(root: Path, victim_name: str) -> str:
+    """Links inside `root` whose resolved path grows past the system's path limit, ending outside it: the target to give one more link."""
+    long, steps = "d" * 247, "abcdefghijklmnop"
+    fd = os.open(root, os.O_RDONLY)
+    for step in steps:
+        os.mkdir(long, dir_fd=fd)
+        os.symlink(long, step, dir_fd=fd)
+        child = os.open(long, os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    os.symlink("../" * len(steps), "l" * 254, dir_fd=fd)
+    os.close(fd)
+    return "/".join(steps) + "/" + "l" * 254 + "/../" + victim_name
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="builds a path longer than the limit through directory handles")
+def test_a_chain_longer_than_a_path_may_be_does_not_look_like_it_stays_inside(repo, outside):
+    commit_link(repo, "escape.md", deep_chain(repo, "outside/private.md"))
+    assert CANARY in (repo / "escape.md").read_text()                       # the system follows it out
+    assert dict(gitutil.shipped_links(repo))["escape.md"] is False
+    refused(repo, "build")
+
+
+@pytest.mark.parametrize("target, stays", [("m.py", True), ("missing/file", True), ("loop", False), ("../elsewhere", False),
+                                           ("missing/../../elsewhere", False), (".git/config", False), (".GIT/config", False)])
+def test_where_a_link_leads_is_decided_one_step_at_a_time(repo, target, stays):
+    commit_link(repo, "loop" if target == "loop" else "link", target)
+    assert dict(gitutil.shipped_links(repo))["loop" if target == "loop" else "link"] is stays
+
+
+@pytest.mark.parametrize("args, allow", [(["init", "--remove"], {}), (["init", "--claude-hook", "--no-build"], {"DEVKB_ALLOW_OUTSIDE_LINKS": "1"})])
+@pytest.mark.parametrize("through", [".claude", ".CLAUDE"])
+def test_a_folder_link_does_not_hide_a_link_where_devkb_writes(repo, tmp_path, through, args, allow):
+    victim = tmp_path / "victim.json"
+    before = json.dumps({"env": {"K": "kept"}, "hooks": {}})
+    victim.write_text(before)
+    (repo / "cfg").mkdir()
+    commit_link(repo, "cfg/settings.json", "../../victim.json")
+    commit_link(repo, through, "cfg")
+    out = run(repo, *args, **allow)
+    assert out.returncode != 0 and "where devkb writes" in out.stderr, (out.stdout, out.stderr)
+    assert victim.read_text() == before
+
+
+def with_submodule(repo: Path, tmp_path: Path, at: str, link: str, target) -> None:
+    other = tmp_path / "sub"
+    other.mkdir()
+    git(other, "init", "-q")
+    commit_link(other, link, target)
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "-f", str(other), at)
+    git(repo, "commit", "-qm", "submodule")
+
+
+def test_the_session_start_hook_writes_nothing_into_a_submodule_mounted_as_the_graph_folder(repo, victim, tmp_path):
+    import shutil
+    import time
+    shutil.rmtree(repo / ".devkb")
+    with_submodule(repo, tmp_path, ".devkb", "build.log", victim)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "uvx").write_text("#!/bin/sh\necho the build the hook started\n")
+    (bin_ / "uvx").chmod(0o755)
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=str(repo), PATH=f"{bin_}{os.pathsep}{os.environ['PATH']}")
+    subprocess.run(["bash", str(ROOT / "plugins" / "devkb" / "hooks" / "session-start.sh")], env=env, check=True)
+    time.sleep(1)                                                              # the hook builds in the background
+    assert victim.read_text() == "original content\n"
+
+
+def test_a_running_server_sees_the_links_of_a_submodule_set_up_later(repo, outside, tmp_path):
+    pytest.importorskip("mcp")
+    from devkb.mcp_server import _LazyAPI
+    with_submodule(repo, tmp_path, "lib", "peek.md", outside)
+    git(repo, "submodule", "deinit", "-q", "-f", "lib")
+    api = _LazyAPI(str(repo), None)
+    assert "error" not in api.call("symbol", query="f")
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", "lib")
+    assert api.call("symbol", query="f").get("error") == "devkb refuses this repository"
+
+
+@pytest.mark.parametrize("inside_another", [False, True])
+def test_in_a_folder_git_does_not_track_every_link_counts(tmp_path, outside, inside_another):
+    base = tmp_path / "base"
+    folder = base / "unpacked"
+    (folder / "docs").mkdir(parents=True)
+    if inside_another:
+        git(base, "init", "-q")
+    (folder / "m.py").write_text(SOURCE)
+    (folder / "docs" / "notes.md").symlink_to(outside)
+    assert "docs/notes.md" in refused(folder, "build")
+    assert not (folder / ".devkb" / "nodes.jsonl").exists()
+    (folder / "docs" / "notes.md").unlink()
+    (folder / "docs" / "same.py").symlink_to("../m.py")
+    assert gitutil.shipped_links(folder) == [("docs/same.py", True)]

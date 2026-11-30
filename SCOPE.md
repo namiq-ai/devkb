@@ -68,7 +68,8 @@ Two things, in one repository, because each is only credible with the other:
 - devkb does not work in a repository that ships a symbolic link leading outside it or into `.git`: reading through the link would show files
   that are not part of the repository. The person running it can allow a repository they trust (`DEVKB_ALLOW_OUTSIDE_LINKS=1`, or
   `"allow_outside_links": true` on its registry entry); a linked worktree is another folder and needs its own. A link where devkb writes is
-  refused in every case. Not checked: links that git does not track, and folders that are not git repositories.
+  refused in every case. In a folder that is not a git repository every link counts. Not checked: a link inside a git repository that git does
+  not track; a clone cannot deliver one, but an archive that carries its own `.git` folder can.
 - The graph lives in the repository's `.devkb/` folder; agents read it through `devkb pack`, `devkb query` or
   `devkb mcp`.
 

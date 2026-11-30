@@ -342,7 +342,7 @@ def log_decision(project: Path, event: dict, route: Route, text: str, detail: di
 def on_prompt(event: dict, backend: Backend | None = None) -> dict | None:
     """The UserPromptSubmit hook's JSON answer for one event; None when there is nothing to add."""
     project = Path(os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd") or ".").resolve()
-    if why := link_refusal(project):
+    if (project / ".devkb").is_dir() and (why := link_refusal(project)):    # only a served folder is looked through
         print(why, file=sys.stderr)
         return None
     record_task(project, event)
