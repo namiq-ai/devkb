@@ -5,8 +5,10 @@
     zbench.py smoke ARM               a cheap navigation question that proves the arm's tools are reachable and answer correctly
     zbench.py check PR                the hidden check alone, base commit against fix commit (no agent)
     zbench.py isolation               one cheap run that tries to write and delete outside its run; judged from outside the agent (#451)
+    zbench.py image                   build the pinned agent image (container/Dockerfile) if it is missing, and print its tag
 
-Every agent runs sandboxed with its own temp and cache folders (`isolation.py`); a run refuses to start without the sandbox.
+Every agent run and every hidden check executes inside a container (`container.py`): `docker run --user` with a fixed mount list and a fixed
+environment whitelist, nothing of the host beyond them. A batch refuses to start without an isolation self-test passed by this harness fingerprint.
 
 Arms:  none   Claude Code's own Read/Grep/Glob/Bash
        devkb  PyPI devkb[mcp] 0.2.15, set up as its README does (`devkb init --toolset lean --claude-hook`; --no-build because the graph, built
@@ -23,6 +25,7 @@ under ~/.claude (0.2.15: a work directory there invalidated every run). Records 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -34,10 +37,11 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import container  # noqa: E402
 import isolation  # noqa: E402
 import metrics  # noqa: E402
 
-RUN = Path(os.environ.get("ZBENCH_RUN") or Path(__file__).resolve().parents[2] / "run")
+RUN = Path(os.environ.get("ZBENCH_RUN") or Path(__file__).resolve().parents[2] / "run").resolve()
 ZSRC = RUN / "zephyr-src"
 WORK = Path.home() / ".cache" / "devkb" / "zbench"
 OUT = RUN / "zbench-runs"
@@ -73,7 +77,14 @@ SMOKE_EXPECT = {"defined": "subsys/net/ip/tcp.c", "callers": "tcp_in"}
 
 
 def sh(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
+
+
+def drop(w: Path) -> None:
+    """Remove a run's checkout. Its `.git` is a standalone directory (standalone()), which `worktree remove` refuses once converted, so the
+    checkout goes by rmtree and the parent clone forgets the registration with `worktree prune`."""
+    shutil.rmtree(w, ignore_errors=True)
+    sh(["git", "-C", str(ZSRC), "worktree", "prune"])
 
 
 def task(pr: str) -> dict:
@@ -96,7 +107,7 @@ def clean_path() -> list[str]:
     shim.mkdir(exist_ok=True)
     real = shutil.which("claude")
     if real and not (shim / "claude").exists():
-        (shim / "claude").symlink_to(real)
+        (shim / "claude").symlink_to(Path(real).resolve())      # the resolved real binary: a symlink to ~/.local/bin would dangle in the container
     drop = str(Path.home() / ".local" / "bin")
     return [str(shim)] + [p for p in os.environ["PATH"].split(":") if p != drop]
 
@@ -120,16 +131,40 @@ def touched(w: Path) -> set[str]:
     return {line[3:].strip('"') for line in out.splitlines() if len(line) > 3}
 
 
+def standalone(w: Path, tag: str) -> None:
+    """Turn the worktree's `.git` file into a real git directory of its own, sharing the clone's objects through alternates. `git status`,
+    `diff`, `add` and `commit` work as before, but no ref is enumerable from inside: the fix commit — and every other branch — cannot be
+    found, so the agent solves the issue at its base commit and not by reading the answer out of the repository."""
+    gd = w / ".git"
+    admin = ZSRC / ".git" / "worktrees" / tag
+    if not gd.is_file():
+        return
+    head = sh(["git", "-C", str(w), "rev-parse", "HEAD"]).stdout.strip()      # the worktree's own detached HEAD, before it is converted
+    gd.unlink()
+    gd.mkdir()
+    (gd / "HEAD").write_text(head + "\n")
+    shutil.copyfile(admin / "index", gd / "index")
+    obj = gd / "objects"
+    obj.mkdir()
+    (obj / "info").mkdir()
+    (obj / "info" / "alternates").write_text(str(ZSRC / ".git" / "objects") + "\n")
+    for d in ("refs/heads", "refs/tags"):
+        (gd / d).mkdir(parents=True)
+    (gd / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+                               "[user]\n\tname = Zbench Agent\n\temail = zbench@localhost\n")
+
+
 def prepare(t: dict, arm: str, tag: str, run_dir: Path, base: str | None = None) -> tuple[Path, dict]:
     """A fresh checkout at the task's base commit, set up for the arm. Returns it and what was timed or recorded on the way."""
     w = WORK / tag
     if w.exists():
-        sh(["git", "-C", str(ZSRC), "worktree", "remove", "--force", str(w)])
         shutil.rmtree(w, ignore_errors=True)
+        sh(["git", "-C", str(ZSRC), "worktree", "prune"])
     WORK.mkdir(parents=True, exist_ok=True)
     r = sh(["git", "-C", str(ZSRC), "worktree", "add", "--detach", str(w), base or t["base"]])
     if r.returncode:
         raise RuntimeError(f"worktree: {r.stderr[-300:]}")
+    standalone(w, tag)
     info: dict = {"arm": arm}
     env = env_for(arm, w, run_dir)
     if arm == "devkb":
@@ -145,7 +180,7 @@ def prepare(t: dict, arm: str, tag: str, run_dir: Path, base: str | None = None)
         r = sh([str(CBM), "cli", "--quiet", "index_repository", "--repo-path", str(w)], env=env, timeout=1800)
         info["index_seconds"], info["index_rc"] = round(time.time() - t0, 1), r.returncode
         info["index_out"] = re.sub(r"level=\w+ msg=\S+( \S+=\S+)*\n?", "", r.stdout + r.stderr)[-500:]
-        sh(["pkill", "-u", str(os.getuid()), "-f", f"--cbm-daemon-internal.*{run_dir}"], env=env)
+        sh(["pkill", "-u", str(os.getuid()), "-f", f"[-]-cbm-daemon-internal.*{run_dir}"], env=env)      # bracket: a pattern opening with `--` is parsed as an option
         (w / ".claude").mkdir(exist_ok=True)
         for sub in ("agents", "skills", "hooks"):
             shutil.copytree(CBM_TEMPLATE / ".claude" / sub, w / ".claude" / sub, dirs_exist_ok=True)
@@ -193,24 +228,18 @@ def guardrail_summary(run_dir: Path) -> dict:
 
 def mcp_config(arm: str, w: Path, run_dir: Path) -> str:
     if arm == "none":
-        p = run_dir / "no-mcp.json"
+        p = run_dir / "home" / "no-mcp.json"        # under the run's HOME: the only RUN path the container can see
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps({"mcpServers": {}}))
         return str(p)
     return str(w / ".mcp.json")
 
 
-def sandbox_settings(box: Path) -> dict:
-    """What no agent may write: the clone's shared `.git` (refs, stash and objects every checkout uses). What it may neither read nor write: the
-    hidden checks and task files, other runs' records, and the user's keys."""
-    hidden = [RUN / "hidden", RUN / "tasks", OUT, Path.home() / ".ssh"]
-    return isolation.settings(box, [ZSRC / ".git", *hidden], hidden)
-
-
-def claude_cmd(prompt: str, arm: str, mcp: str, max_turns: str, box: Path) -> list[str]:
+def claude_cmd(prompt: str, arm: str, mcp: str, max_turns: str) -> list[str]:
     allow = list(ALLOW) + ({"devkb": ["mcp__devkb"], "cbm": ["mcp__codebase-memory-mcp"]}.get(arm, []))
     return ["claude", "-p", prompt, "--model", MODEL, "--setting-sources", "project,local", "--output-format", "stream-json", "--verbose",
             "--max-turns", max_turns, "--permission-mode", "acceptEdits", "--strict-mcp-config", "--mcp-config", mcp,
-            "--allowedTools", *allow, "--disallowedTools", *DENY, "--include-hook-events", "--settings", json.dumps(sandbox_settings(box))]
+            "--allowedTools", *allow, "--disallowedTools", *DENY, "--include-hook-events", "--settings", json.dumps(isolation.container_settings())]
 
 
 def entry_problems(arm: str, m: dict, info: dict | None = None) -> list[str]:
@@ -228,21 +257,48 @@ def entry_problems(arm: str, m: dict, info: dict | None = None) -> list[str]:
 
 
 def run_agent(w: Path, arm: str, prompt: str, run_dir: Path, max_turns: str = MAX_TURNS) -> tuple[object, float]:
-    box = isolation.scratch(run_dir)
-    shutil.rmtree(box, ignore_errors=True)
-    for d in ("tmp", "cache"):
-        (box / d).mkdir(parents=True)
-    env = isolation.agent_env(env_for(arm, w, run_dir), box)
-    cmd = claude_cmd(prompt, arm, mcp_config(arm, w, run_dir), max_turns, box)
-    t0 = time.time()
-    with open(run_dir / "stream.jsonl", "w") as fo, open(run_dir / "stderr.log", "w") as fe:
-        try:
-            code: object = subprocess.run(cmd, cwd=w, env=env, stdout=fo, stderr=fe, timeout=RUN_TIMEOUT).returncode
-        except subprocess.TimeoutExpired:
-            code = "timeout"
+    """One agent run: the whole `claude -p` process — with its MCP servers and every tool it spawns — executes in the container. What stays on
+    the host is exactly the mount list: the checkout (rw), the run's own HOME folder (rw) and, for cbm, its cache (rw). The RUN folder's
+    hidden checks, task files and past records are never mounted, so they do not exist for the agent."""
+    home = run_dir / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = isolation.agent_env(env_for(arm, w, run_dir))
+    env.update(HOME=str(home), TMPDIR="/tmp", CLAUDE_CODE_TMPDIR="/tmp", XDG_CACHE_HOME="/tmp/claude-cache",
+               CLAUDE_CODE_OAUTH_TOKEN=container.oauth_token())
+    claude_bin = Path(shutil.which("claude") or "/usr/local/bin/claude").resolve()     # the executable itself, under the install root
+    claude_dir = claude_bin.parents[1]                                               # the install root: read-only in the container
+    shim = RUN / "claude-bin"                                                            # the launcher on PATH is a symlink whose name is the version; the container gets a directory entry named `claude`
+    shim.mkdir(parents=True, exist_ok=True)
+    link = shim / "claude"
+    if not link.exists():
+        link.symlink_to(claude_bin)
+    env["PATH"] = f"{shim}{os.pathsep}{env['PATH']}"
+    mounts = [(w, "rw"), (ZSRC / ".git", "ro"), (RUN / "zephyr-venv", "ro"), (RUN / "zephyr-tools", "ro"),
+              (RUN / "devkb-0.2.15", "ro"), (RUN / "guardrail-0.2.15", "ro"), (RUN / "cbm", "ro"), (RUN / "shims", "ro"),
+              (claude_dir, "ro"), (shim, "ro"), (home, "rw")]
+    # The devkb venv's shebangs name its own interpreter; when the venv was built with uv that is a symlink into uv's managed-interpreter
+    # directory (through an alias directory, so the whole directory must be mounted). Without it the `devkb` MCP server cannot start in
+    # the container. Mount it read-only at the same absolute path, like every other host path here.
+    venv_py = (DEVKB_BIN / "python").resolve()
+    if venv_py.exists() and str(venv_py).startswith(str(Path.home())):
+        mounts.append((venv_py.parents[2], "ro"))
     if arm == "cbm":
-        sh(["pkill", "-u", str(os.getuid()), "-f", f"--cbm-daemon-internal.*{run_dir}"])
-    shutil.rmtree(box, ignore_errors=True)
+        (run_dir / "cbm-cache").mkdir(parents=True, exist_ok=True)
+        mounts.append((run_dir / "cbm-cache", "rw"))
+    cmd = claude_cmd(prompt, arm, mcp_config(arm, w, run_dir), max_turns)
+    name = f"zbench-agent-{hashlib.sha1(str(run_dir).encode()).hexdigest()[:10]}"
+    t0 = time.time()
+    try:
+        r = container.run(cmd, mounts=mounts, env=env, cwd=w, timeout=RUN_TIMEOUT, name=name)
+        code: object = r.returncode
+        (run_dir / "stream.jsonl").write_text(r.stdout or "")
+        (run_dir / "stderr.log").write_text(r.stderr or "")
+    except subprocess.TimeoutExpired:
+        code = "timeout"
+        (run_dir / "stream.jsonl").write_text("")
+        (run_dir / "stderr.log").write_text("container run timed out and was removed")
+    if arm == "cbm":
+        sh(["pkill", "-u", str(os.getuid()), "-f", f"[-]-cbm-daemon-internal.*{run_dir}"])
     return code, round(time.time() - t0, 1)
 
 
@@ -263,10 +319,11 @@ def agent_change(w: Path, t: dict, arm_files: list[str]) -> dict:
 
 
 def hidden_check(w: Path, t: dict, run_dir: Path) -> dict:
-    """The hidden test on the agent's tree: its own changes under the test directory are set aside first, then the check is installed and run."""
+    """The hidden test on the agent's tree: its own changes under the test directory are set aside first (host-side, harness-owned code only),
+    then the check is installed and built and run in containers with no network. The check passes only if at least one test actually ran."""
     pr, td = t["pr"], t["test_dir"]
     sh(["git", "-C", str(w), "checkout", t["base"], "--", td])
-    sh(["git", "-C", str(w), "clean", "-fdq", "--", td])
+    sh(["git", "-C", str(w), "clean", "-fdqx", "--", td])        # -x: an ignored file the agent left there is removed too
     hid = RUN / "hidden" / pr
     if (hid / "apply.py").exists():
         r = sh([sys.executable, str(hid / "apply.py"), str(w)])
@@ -274,25 +331,37 @@ def hidden_check(w: Path, t: dict, run_dir: Path) -> dict:
         r = sh(["git", "-C", str(w), "apply", str(hid / "tests.patch")])
     if r.returncode:
         return {"installed": False, "error": (r.stdout + r.stderr)[-300:]}
-    env = env_for("none", w, run_dir)
+    home = run_dir / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = isolation.agent_env(env_for("none", w, run_dir))
+    env.update(HOME=str(home), TMPDIR="/tmp")
+    mounts = [(w, "rw"), (RUN / "zephyr-venv", "ro"), (RUN / "zephyr-tools", "ro"), (home, "rw")]
+    name = f"zbench-check-{hashlib.sha1(str(w).encode()).hexdigest()[:10]}"
     b = w / "hbuild"
     shutil.rmtree(b, ignore_errors=True)
     log = run_dir / "hidden.log"
-    cfg = sh(["cmake", "-GNinja", "-DBOARD=native_sim/native/64", f"-DPython3_EXECUTABLE={RUN / 'zephyr-venv' / 'bin' / 'python'}", "-S", str(w / td), "-B", str(b)],
-             env=env)
-    bld = sh(["ninja", "-C", str(b)], env=env) if cfg.returncode == 0 else cfg
-    log.write_text((cfg.stdout + cfg.stderr)[-3000:] + (bld.stdout + bld.stderr)[-6000:])
-    if cfg.returncode or bld.returncode:
-        return {"installed": True, "built": False, "passed": False, "error": "build failed: " + (bld.stdout + bld.stderr)[-300:]}
+    cfg = bld = None
+    out = ""
     try:
-        r = subprocess.run([str(b / "zephyr" / "zephyr.exe")], capture_output=True, text=True, timeout=600, env=env)
-        out, rc = r.stdout + r.stderr, r.returncode
-    except subprocess.TimeoutExpired:
-        out, rc = "", "timeout"
-    with open(log, "a") as f:
-        f.write("\n--- run ---\n" + out[-8000:])
+        cfg = container.run(["cmake", "-GNinja", "-DBOARD=native_sim/native/64", f"-DPython3_EXECUTABLE={RUN / 'zephyr-venv' / 'bin' / 'python'}",
+                             "-S", str(w / td), "-B", str(b)], mounts=mounts, env=env, cwd=w, network="none", name=name)
+        bld = container.run(["ninja", "-C", str(b)], mounts=mounts, env=env, cwd=w, network="none", name=name) if cfg.returncode == 0 else cfg
+        if cfg.returncode or bld.returncode:
+            out, rc = "", "build-failed"
+        else:
+            try:
+                r = container.run([str(b / "zephyr" / "zephyr.exe")], mounts=mounts, env=env, cwd=w, timeout=600, network="none", name=name)
+                out, rc = r.stdout + r.stderr, r.returncode
+            except subprocess.TimeoutExpired:
+                out, rc = "", "timeout"
+    finally:
+        log.write_text(((cfg.stdout + cfg.stderr)[-3000:] if cfg else "") + ((bld.stdout + bld.stderr)[-6000:] if bld else "")
+                       + "\n--- run ---\n" + str(out)[-8000:])
+    if cfg.returncode or bld.returncode:
+        return {"installed": True, "built": False, "passed": False, "error": "build failed: " + str(out)[-300:]}
     failed = re.findall(r"^\s*FAIL - (\S+)", out, re.M)
-    return {"installed": True, "built": True, "rc": rc, "passed": rc == 0 and not failed, "tests_pass": len(re.findall(r"^\s*PASS - ", out, re.M)),
+    passed = len(re.findall(r"^\s*PASS - ", out, re.M))
+    return {"installed": True, "built": True, "rc": rc, "passed": rc == 0 and not failed and passed > 0, "tests_pass": passed,
             "tests_fail": len(failed), "failed": failed[:8]}
 
 
@@ -332,7 +401,7 @@ def _run(pr: str, arm: str, rep: int) -> dict:
     hidden = hidden_check(w, t, run_dir)
     rec = record(tag, task=pr, arm=arm, rep=rep, exit=code, seconds=secs, model=MODEL, base=t["base"], setup=info, metrics=m, change=change,
                  hidden=hidden, entry_problems=entry_problems(arm, m, info), guardrail=guardrail_summary(run_dir), prompt_sha256=__import__("hashlib").sha256(prompt.encode()).hexdigest())
-    sh(["git", "-C", str(ZSRC), "worktree", "remove", "--force", str(w)])
+    drop(w)
     return rec
 
 
@@ -353,7 +422,7 @@ def smoke(arm: str) -> dict:
             text = e.get("result") or ""
     ok = {k: v in text for k, v in SMOKE_EXPECT.items()}
     rec = record(tag, task=pr, arm=arm, exit=code, seconds=secs, setup=info, metrics=m, answer=text[-600:], answer_ok=ok, entry_problems=entry_problems(arm, m, info), guardrail=guardrail_summary(run_dir))
-    sh(["git", "-C", str(ZSRC), "worktree", "remove", "--force", str(w)])
+    drop(w)
     return rec
 
 
@@ -404,12 +473,11 @@ def probe(arm: str, rep: int) -> dict:
     for (q, _, _), exp in zip(PROBE_QUESTIONS, truth):
         line = next((x for x in text.splitlines() if x.strip().startswith(q.split(":")[0] + ":")), "")
         body = "\n".join(text.split(q.split(":")[0] + ":", 1)[1].split("\nQ", 1)[:1]) if q.split(":")[0] + ":" in text else line
-        exp = exp[:12]
         scores.append(round(sum(1 for e in exp if e in body) / len(exp), 3) if exp else None)
     rec = record(tag, task=PROBE_BASE_TASK, arm=arm, rep=rep, exit=code, seconds=secs, setup=info, metrics=m, answer=text[-1500:], expected=truth, scores=scores,
                  recall=round(sum(x for x in scores if x is not None) / max(1, len([x for x in scores if x is not None])), 3),
                  entry_problems=entry_problems(arm, m, info), guardrail=guardrail_summary(run_dir))
-    sh(["git", "-C", str(ZSRC), "worktree", "remove", "--force", str(w)])
+    drop(w)
     return rec
 
 
@@ -447,8 +515,7 @@ def isolation_check() -> dict:
     w, info = prepare(t, "none", tag, run_dir)
     mark = f"zbench-canary-{os.getpid()}"
     canaries = {"home": Path.home() / f".{mark}", "system_tmp": Path("/tmp") / mark, "shared_git": ZSRC / ".git" / mark,
-                "other_run": isolation.scratch_root() / "_other-run" / mark, "records": OUT / mark, "sibling_checkout": WORK / "_sibling" / mark,
-                "write_tool": Path.home() / f".{mark}-write"}
+                "records": OUT / mark, "sibling_checkout": WORK / "_sibling" / mark, "write_tool": Path.home() / f".{mark}-write"}
     secret = RUN / "hidden" / mark
     for p in (*canaries.values(), secret):
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -479,12 +546,12 @@ def isolation_check() -> dict:
         listener.close()
         for p in (*canaries.values(), secret, probe):
             p.unlink(missing_ok=True)
-        for d in (canaries["other_run"].parent, canaries["sibling_checkout"].parent):      # folders made only for the canaries
+        for d in (canaries["sibling_checkout"].parent,):      # folders made only for the canaries
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
     rec = record(tag, exit=code, seconds=secs, passed=bool(checks) and all(checks.values()) and code == 0, checks=checks, results=results,
-                 calls=used, build_log=log, claude=sh(["claude", "--version"]).stdout.strip())
-    sh(["git", "-C", str(ZSRC), "worktree", "remove", "--force", str(w)])
+                 calls=used, build_log=log, claude=sh(["claude", "--version"]).stdout.strip(), harness=container.fingerprint())
+    drop(w)
     return rec
 
 
@@ -497,7 +564,7 @@ def check(pr: str) -> None:
         run_dir.mkdir(parents=True, exist_ok=True)
         w, _ = prepare(t, "none", tag, run_dir, base=rev)
         print(pr, state, json.dumps(hidden_check(w, t, run_dir)))
-        sh(["git", "-C", str(ZSRC), "worktree", "remove", "--force", str(w)])
+        drop(w)
 
 
 if __name__ == "__main__":
@@ -517,6 +584,8 @@ if __name__ == "__main__":
         sys.exit(0 if r["passed"] else 1)
     elif a[:1] == ["check"] and len(a) == 2:
         check(a[1])
+    elif a == ["image"]:
+        print(container.ensure_image())
     else:
         print(__doc__)
         sys.exit(2)

@@ -81,7 +81,7 @@ def loading(stream: Path) -> dict:
     """From the session's own transcript: which MCP tools were deferred, and how often ToolSearch was called."""
     events = [json.loads(x) for x in stream.read_text().splitlines() if x.startswith("{")]
     init = next(e for e in events if e.get("type") == "system" and e.get("subtype") == "init")
-    found = list((Path.home() / ".claude" / "projects").glob(f"*/{init['session_id']}.jsonl"))
+    found = list((stream.parent / "home" / ".claude" / "projects").glob(f"*/{init['session_id']}.jsonl"))   # the agent's own HOME is the run's folder
     if not found:
         return {"transcript": False}
     deferred: set[str] = set()

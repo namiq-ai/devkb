@@ -66,10 +66,16 @@ def preflight() -> list[str]:
     running = subprocess.run(["pgrep", "-f", "zbench.py run"], capture_output=True, text=True).stdout.split()
     if running:
         bad.append(f"another zbench run is active: {running}")
+    if subprocess.run(["docker", "info"], capture_output=True).returncode:
+        bad.append("the docker daemon is not reachable")
+    if not zbench.container.image_present():
+        bad.append(f"the pinned agent image {zbench.container.image()} is missing: run `zbench.py image`")
     try:
         rec = json.loads((zbench.OUT / "isolation" / "record.json").read_text())
         if not rec["passed"] or rec["claude"] != subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip():
             bad.append("the isolation self-test did not pass with this Claude Code version: run `zbench.py isolation`")
+        if rec.get("harness") != zbench.container.fingerprint():
+            bad.append(f"the isolation self-test ran against another harness ({rec.get('harness')} != {zbench.container.fingerprint()}): run `zbench.py isolation`")
     except (OSError, ValueError, KeyError):
         bad.append("no isolation self-test record: run `zbench.py isolation`")
     for arm in zbench.ARMS:
