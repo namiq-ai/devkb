@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the harness and
 
 
 def test_the_agent_gets_none_of_the_launching_sessions_variables():
-    env = {"PATH": "/usr/bin", "HOME": "/home/u", "CLAUDECODE": "1", "CLAUDE_EFFORT": "max", "CLAUDE_CODE_SESSION_ID": "x",
+    env = {"PATH": "/usr/bin", "HOME": str(Path.home()), "CLAUDECODE": "1", "CLAUDE_EFFORT": "max", "CLAUDE_CODE_SESSION_ID": "x",
            "TMPDIR": "/shared", "CLAUDE_CODE_OAUTH_TOKEN": "t", "ZEPHYR_BASE": "/zb"}
     out = isolation.agent_env(env)
     assert {k for k in out if k.startswith("CLAUDE")} == {"CLAUDE_CODE_OAUTH_TOKEN"}
